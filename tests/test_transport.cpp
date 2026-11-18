@@ -1,6 +1,8 @@
 // Copyright 2026 Summon Software Labs.
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -11,6 +13,17 @@
 #include "sncf/version.hpp"
 #include "test_framework.hpp"
 #include "test_support.hpp"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 
 namespace {
 
@@ -357,6 +370,39 @@ SNCF_TEST(transport_ping_and_lifecycle_over_a_real_socket) {
   SNCF_CHECK_EQ(fabric.value()->counters().internal_apply_failures, 0U);
 }
 
+SNCF_TEST(transport_stop_does_not_wait_for_an_idle_client) {
+  sncf_test::Harness harness;
+  auto fabric = harness.open();
+  SNCF_REQUIRE(fabric.ok());
+  Server::Options options;
+  options.port = 0;
+  options.worker_threads = 2;
+  auto server = Server::start(*fabric.value(), options);
+  SNCF_REQUIRE(server.ok());
+
+  // One completed request proves a worker serves this client; the worker then
+  // waits in a receive for the client's next frame.
+  auto client = Client::connect("127.0.0.1", server.value()->port());
+  SNCF_REQUIRE(client.ok());
+  const bool answered = client.value()->call("ping", Value::object({})).ok();
+
+  // stop() runs on a helper thread with the client still connected and idle;
+  // closing the client afterwards releases a stop() that is still waiting.
+  std::promise<void> stopped;
+  std::future<void> done = stopped.get_future();
+  std::thread stopping([&server, &stopped]() {
+    server.value()->stop();
+    stopped.set_value();
+  });
+  const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  client.value()->close();
+  stopping.join();
+  SNCF_CHECK(answered);
+  // stop() shut the connection down, which on Windows does not end a receive
+  // already waiting, so it joined the worker only once the client left.
+  SNCF_CHECK(returned);
+}
+
 SNCF_TEST(transport_malformed_frames_are_refused_without_state_change) {
   sncf_test::Harness harness;
   auto fabric = harness.open();
@@ -667,6 +713,41 @@ SNCF_TEST(transport_frame_codec_round_trip_and_bounds) {
   auto second = decode_frame(doubled.substr(consumed), 1024, consumed);
   SNCF_REQUIRE(second.ok());
   SNCF_CHECK_EQ(second.value().request_id, 42U);
+}
+
+SNCF_TEST(transport_another_socket_cannot_take_a_listening_port) {
+#if defined(_WIN32)
+  sncf_test::Harness harness;
+  auto fabric = harness.open();
+  SNCF_REQUIRE(fabric.ok());
+  Server::Options options;
+  options.port = 0;
+  options.worker_threads = 1;
+  auto first = Server::start(*fabric.value(), options);
+  SNCF_REQUIRE(first.ok());
+  // Another program asks for the same port with SO_REUSEADDR, which Windows
+  // honours even while the port is listening unless the listener took it
+  // exclusively. The socket never listens, so stopping the server is not
+  // affected by it.
+  const SOCKET intruder = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  const BOOL reuse = TRUE;
+  (void)::setsockopt(intruder, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse));
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(first.value()->port());
+  (void)::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+  const bool taken = intruder != INVALID_SOCKET &&
+                     ::bind(intruder, reinterpret_cast<const sockaddr*>(&address),
+                            static_cast<int>(sizeof(address))) == 0;
+  if (intruder != INVALID_SOCKET) {
+    (void)::closesocket(intruder);
+  }
+  first.value()->stop();
+  SNCF_CHECK(intruder != INVALID_SOCKET);
+  // Two fabrics must never share one listening port: the second bind fails.
+  SNCF_CHECK(!taken);
+#endif
 }
 
 }  // namespace

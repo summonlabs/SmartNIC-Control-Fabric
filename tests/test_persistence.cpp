@@ -1,7 +1,11 @@
 // Copyright 2026 Summon Software Labs.
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "sncf/persistence.hpp"
@@ -286,6 +290,98 @@ SNCF_TEST(persistence_record_document_round_trip) {
   }));
   SNCF_CHECK(!unknown_kind.ok());
   SNCF_CHECK(unknown_kind.code() == ReasonCode::RefusedInvalidEnumValue);
+}
+
+SNCF_TEST(persistence_compaction_waits_for_a_reader_of_the_journal) {
+  TempDir directory;
+  const Value document = Value::object({{"marker", Value::string("state")}});
+  auto journal = open_journal(directory.path());
+  SNCF_REQUIRE(journal->append(make_record(1)).ok());
+  SNCF_REQUIRE(journal->append(make_record(2)).ok());
+  bool reader_opened = false;
+  bool compacted = false;
+  {
+    // Tooling inspecting the store holds the journal open while a compaction
+    // replaces it, and closes it shortly after.
+    std::ifstream reader(journal_path(directory.path()), std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread compactor([&journal, &document, &compacted] {
+      compacted = journal->write_snapshot(document, RecordSequence::from_value(2)).ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    compactor.join();
+  }
+  SNCF_CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the compaction.
+  SNCF_CHECK(compacted);
+  SNCF_CHECK(journal->append(make_record(3)).ok());
+}
+
+SNCF_TEST(persistence_a_failed_journal_rewrite_keeps_the_journal_writable) {
+  TempDir directory;
+  {
+    auto journal = open_journal(directory.path());
+    SNCF_REQUIRE(journal->append(make_record(1)).ok());
+    SNCF_REQUIRE(journal->append(make_record(2)).ok());
+    // A directory where the rewritten journal is staged makes the rewrite fail
+    // after the snapshot is in place and the journal has been closed.
+    const auto staging = directory.path() / "journal.tmp";
+    std::error_code error;
+    std::filesystem::create_directory(staging, error);
+    SNCF_CHECK(!error);
+    SNCF_CHECK(!journal->write_snapshot(Value::object({{"marker", Value::string("state")}}),
+                                        RecordSequence::from_value(2))
+                    .ok());
+    std::filesystem::remove(staging, error);
+    // The untouched original journal stays the store's journal and takes the
+    // next record instead of refusing every write until a restart.
+    SNCF_CHECK(journal->append(make_record(3)).ok());
+  }
+  auto journal = open_journal(directory.path());
+  SNCF_CHECK(recovery_is_usable(journal->report().disposition));
+  SNCF_CHECK(journal->report().snapshot_sequence == 2U);
+  SNCF_CHECK_EQ(journal->recovered().size(), 1U);
+  if (!journal->recovered().empty()) {
+    SNCF_CHECK_EQ(journal->recovered()[0].sequence.value(), 3U);
+  }
+}
+
+SNCF_TEST(persistence_reopens_after_a_later_compaction_is_interrupted) {
+  TempDir directory;
+  const Value second = Value::object({{"marker", Value::string("second")}});
+  {
+    auto journal = open_journal(directory.path());
+    SNCF_REQUIRE(journal->append(make_record(1)).ok());
+    SNCF_REQUIRE(journal->append(make_record(2)).ok());
+    SNCF_REQUIRE(journal->write_snapshot(Value::object({{"marker", Value::string("first")}}),
+                                         RecordSequence::from_value(2))
+                     .ok());
+    SNCF_REQUIRE(journal->append(make_record(3)).ok());
+    SNCF_REQUIRE(journal->append(make_record(4)).ok());
+  }
+  // A crash after the second snapshot is in place but before the journal is
+  // rewritten leaves the new snapshot next to the journal that starts after
+  // the first snapshot.
+  const std::string interrupted = read_file(journal_path(directory.path()));
+  {
+    auto journal = open_journal(directory.path());
+    SNCF_REQUIRE(journal->write_snapshot(second, RecordSequence::from_value(4)).ok());
+  }
+  write_file(journal_path(directory.path()), interrupted);
+
+  auto journal = open_journal(directory.path());
+  // The snapshot holds every record the journal holds, so no history is
+  // missing and the store opens.
+  SNCF_CHECK(recovery_is_usable(journal->report().disposition));
+  SNCF_CHECK(journal->report().snapshot_sequence == 4U);
+  SNCF_CHECK_EQ(journal->recovered().size(), 0U);
+  auto loaded = journal->load_snapshot();
+  SNCF_CHECK(loaded.ok());
+  if (loaded.ok()) {
+    SNCF_CHECK(loaded.value() == second);
+  }
+  SNCF_CHECK_EQ(journal->next_sequence().value(), 5U);
 }
 
 }  // namespace

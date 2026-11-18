@@ -73,6 +73,9 @@ void shutdown_socket(socket_t socket) noexcept {
   }
 #if defined(_WIN32)
   ::shutdown(socket, SD_BOTH);
+  // shutdown() does not end a recv() another thread is already blocked in on
+  // Windows; cancelling the socket's pending I/O does.
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(socket), nullptr);
 #else
   ::shutdown(socket, SHUT_RDWR);
 #endif
@@ -154,7 +157,14 @@ Result<socket_t> listen_on(const std::string& address, std::uint16_t port, std::
     return Status(ReasonCode::RefusedJournalUnavailable, "listening socket could not be created");
   }
   const int reuse = 1;
+#if defined(_WIN32)
+  // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+  // listening; exclusive use makes that second bind fail instead.
+  ::setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
+               sizeof(reuse));
+#else
   ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
 
   sockaddr_in local{};
   local.sin_family = AF_INET;

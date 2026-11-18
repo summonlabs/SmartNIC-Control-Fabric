@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <system_error>
+#include <thread>
 
 #include "sncf/canonical.hpp"
 #include "sncf/crash.hpp"
@@ -152,8 +154,31 @@ Result<void> write_file_atomic_prepare(const std::filesystem::path& path, const 
 Result<void> replace_file(const std::filesystem::path& from, const std::filesystem::path& to) noexcept {
   // The rename replaces the destination itself. Removing the destination first
   // would open a window in which neither copy exists.
+  // While a reader has the destination open (tooling inspecting the store, an
+  // antivirus or indexing scan) the rename fails on Windows until the reader
+  // closes the file, so it is retried for a bounded time (about 2 s). A
+  // directory in the way is not transient and fails at once.
   std::error_code error;
-  std::filesystem::rename(from, to, error);
+  for (int attempt = 0;; ++attempt) {
+    error.clear();
+    std::filesystem::rename(from, to, error);
+    if (!error) {
+      break;
+    }
+#if defined(_WIN32)
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    std::error_code kind;
+    const bool transient = error.category() == std::system_category() &&
+                           (error.value() == 5 || error.value() == 32 || error.value() == 33) &&
+                           !std::filesystem::is_directory(to, kind);
+#else
+    const bool transient = false;
+#endif
+    if (!transient || attempt >= 100) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   if (error) {
     return Status(ReasonCode::RefusedJournalUnavailable, "atomic replace failed: " + error.message());
   }
@@ -445,13 +470,18 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
       journal->report_.detail = "journal first sequence is zero";
       return journal;
     }
-    // The journal either starts at the beginning of history, or continues
-    // exactly where a snapshot that is present on disk ends. Anything else means
-    // a prefix of history is missing, and replaying the remainder would silently
-    // serve a partial state.
+    // The journal either starts at the beginning of history, or starts no later
+    // than the record after a snapshot that is present on disk. Anything else
+    // means a prefix of history is missing, and replaying the remainder would
+    // silently serve a partial state. A journal that starts inside the
+    // snapshot's range is what a crash between the snapshot rename and the
+    // journal rewrite leaves; the records the snapshot holds are discarded
+    // below. Requiring the journal to start exactly after the snapshot refused
+    // that store whenever an earlier compaction had already rewritten the
+    // journal.
     const bool starts_history = header_first == 1U;
     const bool continues_snapshot =
-        snapshot_sequence_value > 0U && header_first == snapshot_sequence_value + 1U;
+        snapshot_sequence_value > 0U && header_first <= snapshot_sequence_value + 1U;
     if (!starts_history && !continues_snapshot) {
       journal->report_.disposition = RecoveryDisposition::HistoryIncompleteRefused;
       journal->report_.reason = ReasonCode::RefusedSequenceGap;
@@ -751,12 +781,18 @@ Result<void> Journal::rewrite(RecordSequence first_sequence) noexcept {
 
   const auto journal_file = journal_path(options_.directory);
   const auto journal_temp = options_.directory / "journal.tmp";
+  // A failed rewrite returned with the journal closed, so every later append
+  // was refused as "journal is not open" until a restart. The original journal
+  // is untouched by a failed rewrite, so it is reopened for append and the
+  // store stays usable.
   auto prepared = write_file_atomic_prepare(journal_temp, header);
   if (!prepared.ok()) {
+    static_cast<void>(open_append_stream());
     return prepared.status();
   }
   auto replaced = replace_file(journal_temp, journal_file);
   if (!replaced.ok()) {
+    static_cast<void>(open_append_stream());
     return replaced.status();
   }
   next_sequence_ = first_sequence;

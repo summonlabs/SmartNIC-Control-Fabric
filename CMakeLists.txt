@@ -50,8 +50,10 @@ function(sncf_apply_asan target)
     return()
   endif()
   if(MSVC)
-    target_compile_options(${target} PRIVATE /fsanitize=address)
-    target_link_options(${target} PRIVATE /fsanitize=address)
+    # Debug information is required: without it MSVC warns C5072 for every
+    # source, which /WX turns into an error.
+    target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+    target_link_options(${target} PRIVATE /DEBUG /INCREMENTAL:NO)
   else()
     target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
     target_link_options(${target} PRIVATE -fsanitize=address)
