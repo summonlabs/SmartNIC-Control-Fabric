@@ -503,7 +503,7 @@ SNCF_TEST(transport_truncated_frame_never_yields_a_success) {
   auto pong = healthy.value()->call("ping", Value::object({}));
   SNCF_REQUIRE(pong.ok());
   healthy.value()->close();
-  SNCF_CHECK(server.value()->stats().frames_rejected >= 0U);
+  SNCF_CHECK(server.value()->stats().connections_accepted >= 2U);
   server.value()->stop();
 }
 
@@ -563,7 +563,8 @@ SNCF_TEST(transport_serves_concurrent_clients_from_several_threads) {
         return;
       }
       for (int index = 0; index < kRequests; ++index) {
-        const std::uint64_t command = static_cast<std::uint64_t>(worker) * 1000U + index + 1U;
+        const std::uint64_t command = static_cast<std::uint64_t>(worker) * 1000U +
+                                      static_cast<std::uint64_t>(index) + 1U;
         auto result = client.value()->call(
             "register_smartnic", smartnic_arguments(command, "concurrent-nic-" + std::to_string(command)));
         if (!result.ok()) {
@@ -593,7 +594,8 @@ SNCF_TEST(transport_shutdown_request_stops_the_server_with_work_in_flight) {
   SNCF_REQUIRE(fabric.ok());
   Server::Options options;
   options.port = 0;
-  options.worker_threads = 3;
+  // Each of the three clients below keeps a worker for as long as it runs.
+  options.worker_threads = 4;
   auto server = Server::start(*fabric.value(), options);
   SNCF_REQUIRE(server.ok());
 
@@ -608,9 +610,9 @@ SNCF_TEST(transport_shutdown_request_stops_the_server_with_work_in_flight) {
       std::uint64_t command = 500000U + static_cast<std::uint64_t>(worker) * 100U;
       while (!stop_requested.load(std::memory_order_acquire)) {
         (void)client.value()->call("ping", Value::object({}));
-        (void)client.value()->call(
-            "register_smartnic",
-            smartnic_arguments(command++, "in-flight-" + std::to_string(command)));
+        ++command;
+        (void)client.value()->call("register_smartnic",
+                                   smartnic_arguments(command, "in-flight-" + std::to_string(command)));
       }
       client.value()->close();
     });

@@ -357,7 +357,7 @@ SNCF_TEST(fabric_shutdown_refuses_further_mutation) {
   Harness harness;
   auto fabric = harness.open();
   SNCF_REQUIRE(fabric.ok());
-  Topology topology = sncf_test::build_topology(*fabric.value(), harness);
+  sncf_test::build_topology(*fabric.value(), harness);
   fabric.value()->shutdown();
   SNCF_CHECK(!fabric.value()->is_running());
   RegisterSmartNicRequest request;

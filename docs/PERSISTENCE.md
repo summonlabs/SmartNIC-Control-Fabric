@@ -8,7 +8,13 @@
   snapshot.sncf   optional compacted state document
   journal.tmp     transient, only during compaction
   snapshot.tmp    transient, only during compaction
+  owner.lock      held by the running coordinator
 ```
+
+A store has one coordinator at a time. A second open is refused with
+`refused_journal_unavailable` while the first one runs; the operating system
+releases the lock with the process. A read-only open takes no lock, creates and
+removes nothing, and leaves a torn tail as it is.
 
 ## Journal format
 
@@ -57,6 +63,11 @@ every interruption safe:
 | snapshot replace | snapshot at *S*; records up to *S* are filtered out of the journal |
 | journal rewrite begins | snapshot at *S* plus the old journal; records up to *S* are skipped |
 | journal removed, before its replacement is renamed | snapshot at *S* alone; a fresh journal starts at *S+1* |
+
+A snapshot is decoded once before it replaces the previous one, so the runtime
+never exchanges its history for a document it could not read back. When the
+snapshot is unusable and the journal still starts at sequence 1, the whole
+journal is replayed, including the records the snapshot covered.
 
 Filtering records whose sequence is at or below the snapshot sequence makes the
 snapshot-plus-journal combination idempotent regardless of where compaction
@@ -148,7 +159,8 @@ records a new observation and moves it to `fresh`.
 The journal is bounded by `max_journal_records` and `max_journal_bytes`. When
 either bound is reached, further appends are refused with `refused_store_full`
 until compaction runs, so growth is bounded and the refusal is observable rather
-than silent.
+than silent. Opening a store compacts it first when there is no room for the
+recovery records.
 
 The lease table is bounded by `max_leases`, the same bound the snapshot decoder
 enforces, so any snapshot the runtime writes is one it can read back. Before a
@@ -178,4 +190,7 @@ is evicted, the highest evicted command identity for that principal becomes a
 durable floor. A command at or below its principal floor can no longer be told
 apart from new work, so it is refused with `refused_replay_window_exceeded`
 rather than re-executed — a duplicate can degrade to a refusal, never to a second
-deployment. The floor survives restart and is part of the durable state.
+deployment. The floor survives restart and is part of the durable state. The
+floors are bounded as well: when their table is full, the lowest principals share
+one floor, stored under the nil principal, which then holds for every principal
+without a floor of its own.

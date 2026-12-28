@@ -1,10 +1,12 @@
 // Copyright 2026 Summon Software Labs.
 #include "sncf/transport.hpp"
 
+#include <cerrno>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <deque>
 #include <mutex>
 #include <set>
@@ -22,6 +24,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -81,6 +84,17 @@ void shutdown_socket(socket_t socket) noexcept {
 #endif
 }
 
+/// Whether accept() failed because the listener itself is gone. Everything else
+/// concerns one connection, or passes.
+bool listener_is_gone() noexcept {
+#if defined(_WIN32)
+  const int code = ::WSAGetLastError();
+  return code == WSAENOTSOCK || code == WSAEINVAL || code == WSANOTINITIALISED || code == WSAEINTR;
+#else
+  return errno == EBADF || errno == EINVAL || errno == ENOTSOCK;
+#endif
+}
+
 Result<std::size_t> send_all(socket_t socket, std::string_view bytes) noexcept {
   std::size_t sent = 0;
   while (sent < bytes.size()) {
@@ -88,7 +102,16 @@ Result<std::size_t> send_all(socket_t socket, std::string_view bytes) noexcept {
 #if defined(_WIN32)
     const int written = ::send(socket, bytes.data() + sent, static_cast<int>(chunk), 0);
 #else
-    const ssize_t written = ::send(socket, bytes.data() + sent, chunk, 0);
+    // A peer that is gone is a failed write, not a signal that ends the process.
+#if defined(MSG_NOSIGNAL)
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;
+#endif
+    const ssize_t written = ::send(socket, bytes.data() + sent, chunk, kFlags);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
     const int written_int = static_cast<int>(written);
 #endif
 #if defined(_WIN32)
@@ -106,7 +129,10 @@ Result<std::size_t> recv_some(socket_t socket, char* buffer, std::size_t capacit
 #if defined(_WIN32)
   const int received = ::recv(socket, buffer, static_cast<int>(capacity), 0);
 #else
-  const ssize_t received = ::recv(socket, buffer, capacity, 0);
+  ssize_t received = 0;
+  do {
+    received = ::recv(socket, buffer, capacity, 0);
+  } while (received < 0 && errno == EINTR);
 #endif
   if (received < 0) {
     return Status(ReasonCode::RefusedJournalUnavailable, "connection read failed");
@@ -134,7 +160,12 @@ Result<socket_t> connect_to(const std::string& host, std::uint16_t port) noexcep
     if (socket == kInvalidSocket) {
       continue;
     }
-    if (::connect(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0) {
+#if defined(_WIN32)
+    const int address_length = static_cast<int>(candidate->ai_addrlen);
+#else
+    const socklen_t address_length = candidate->ai_addrlen;
+#endif
+    if (::connect(socket, candidate->ai_addr, address_length) == 0) {
       break;
     }
     close_socket(socket);
@@ -270,9 +301,14 @@ Result<std::unique_ptr<Server>> Server::start(Fabric& fabric, Options options) n
   server->impl_->listen_socket = socket.value();
   server->port_ = bound_port;
   server->impl_->service = std::make_unique<FabricService>(fabric);
-  server->impl_->accept_thread = std::thread([raw = server.get()] { raw->accept_main(); });
-  for (std::size_t i = 0; i < server->impl_->options.worker_threads; ++i) {
-    server->impl_->workers.emplace_back([raw = server.get()] { raw->worker_main(); });
+  try {
+    for (std::size_t i = 0; i < server->impl_->options.worker_threads; ++i) {
+      server->impl_->workers.emplace_back([raw = server.get()] { raw->worker_main(); });
+    }
+    server->impl_->accept_thread = std::thread([raw = server.get()] { raw->accept_main(); });
+  } catch (const std::exception&) {
+    server->stop();
+    return Status(ReasonCode::RefusedCapacityExceeded, "the server threads could not be started");
   }
   return server;
 }
@@ -291,7 +327,11 @@ void Server::accept_main() noexcept {
     const socket_t client =
         ::accept(impl.listen_socket, reinterpret_cast<sockaddr*>(&remote), &length);
     if (client == kInvalidSocket) {
-      return;
+      if (impl.stopping.load(std::memory_order_acquire) || listener_is_gone()) {
+        return;
+      }
+      std::this_thread::yield();
+      continue;
     }
     if (impl.stopping.load(std::memory_order_acquire)) {
       close_socket(client);
@@ -402,6 +442,20 @@ void Server::serve_connection(std::intptr_t client_handle) noexcept {
         (void)send_all(client, bytes);
         return;
       }
+      if (!parsed.value().is_object()) {
+        {
+          std::lock_guard<std::mutex> guard(impl.stats_mutex);
+          ++impl.stats.requests_refused;
+        }
+        reply.kind = FrameKind::Error;
+        reply.payload = protocol_error_value(
+                            Status(ReasonCode::RefusedMalformedInput, "a request must be an object"))
+                            .to_canonical();
+        if (!send_all(client, reply.encode()).ok()) {
+          return;
+        }
+        continue;
+      }
       const Value* op = parsed.value().find("op");
       const Value* args = parsed.value().find("args");
       Result<Value> result =
@@ -448,7 +502,9 @@ void Server::serve_connection(std::intptr_t client_handle) noexcept {
       continue;
     }
     if (decoded.code() == ReasonCode::RefusedTruncatedInput) {
-      if (buffer.size() > kMaxBufferedBytes) {
+      // An unfinished frame is never longer than its bound; the decoder has
+      // already refused one that says so.
+      if (buffer.size() > impl.options.max_frame_bytes + kFrameHeaderBytes) {
         std::lock_guard<std::mutex> guard(impl.stats_mutex);
         ++impl.stats.frames_rejected;
         return;
@@ -491,9 +547,18 @@ void Server::stop() noexcept {
     return;
   }
   // Wake the accept loop without waiting on a timeout.
-  auto waker = connect_to(impl.options.bind_address, port_);
+  // A listener on every address is reached through the loopback one.
+  auto waker = connect_to(impl.options.bind_address == "0.0.0.0" ? "127.0.0.1" : impl.options.bind_address, port_);
   if (waker.ok()) {
     close_socket(waker.value());
+  } else {
+    // The listener cannot be reached, so it is ended under the accept call.
+#if defined(_WIN32)
+    ::closesocket(impl.listen_socket);
+    impl.listen_socket = kInvalidSocket;
+#else
+    ::shutdown(impl.listen_socket, SHUT_RDWR);
+#endif
   }
   if (impl.accept_thread.joinable() && impl.accept_thread.get_id() != std::this_thread::get_id()) {
     impl.accept_thread.join();
@@ -586,7 +651,7 @@ Result<Value> Client::call(std::string_view operation, Value arguments) noexcept
     if (decoded.code() != ReasonCode::RefusedTruncatedInput) {
       return decoded.status();
     }
-    if (buffer_.size() > kMaxBufferedBytes) {
+    if (buffer_.size() > kMaxBufferedBytes + kFrameHeaderBytes) {
       return Status(ReasonCode::RefusedOversizedInput, "response exceeds the buffered bound");
     }
     auto received = recv_some(static_cast<socket_t>(socket_), chunk.data(), chunk.size());
@@ -617,7 +682,7 @@ Result<Value> Client::send_raw_frame(std::string_view bytes) noexcept {
     if (decoded.code() != ReasonCode::RefusedTruncatedInput) {
       return decoded.status();
     }
-    if (buffer_.size() > kMaxBufferedBytes) {
+    if (buffer_.size() > kMaxBufferedBytes + kFrameHeaderBytes) {
       return Status(ReasonCode::RefusedOversizedInput, "response exceeds the buffered bound");
     }
     auto received = recv_some(static_cast<socket_t>(socket_), chunk.data(), chunk.size());
@@ -658,7 +723,7 @@ Result<Frame> Client::read_frame() noexcept {
     if (decoded.code() != ReasonCode::RefusedTruncatedInput) {
       return decoded.status();
     }
-    if (buffer_.size() > kMaxBufferedBytes) {
+    if (buffer_.size() > kMaxBufferedBytes + kFrameHeaderBytes) {
       return Status(ReasonCode::RefusedOversizedInput, "response exceeds the buffered bound");
     }
     auto received = recv_some(static_cast<socket_t>(socket_), chunk.data(), chunk.size());

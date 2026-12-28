@@ -1,6 +1,8 @@
 // sncf: inspection, export, verification and service tooling for the SmartNIC
 // Control Fabric runtime.
 // Copyright 2026 Summon Software Labs.
+#include <system_error>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -39,11 +41,16 @@ struct Arguments {
   bool json = false;
   bool valid = true;
 
-  [[nodiscard]] std::size_t number(const std::string& text) const {
-    try {
-      return static_cast<std::size_t>(std::stoull(text));
-    } catch (...) {
-      return 0;
+  bool help = false;
+
+  /// A number that cannot be read in full is a usage error, never another number.
+  template <class Number>
+  void number(const std::string& option, const std::string& text, Number& out) {
+    const char* const end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, out);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      std::cerr << option << " needs a number in its range, not " << text << "\n";
+      valid = false;
     }
   }
 };
@@ -61,17 +68,17 @@ Arguments parse(int argc, char** argv) {
     if (token == "--store" && has_value) {
       arguments.store = argv[++i];
     } else if (token == "--instance" && has_value) {
-      arguments.instance = std::strtoull(argv[++i], nullptr, 10);
+      arguments.number(token, argv[++i], arguments.instance);
     } else if (token == "--port" && has_value) {
-      arguments.port = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+      arguments.number(token, argv[++i], arguments.port);
     } else if (token == "--connections" && has_value) {
-      arguments.connections = arguments.number(argv[++i]);
+      arguments.number(token, argv[++i], arguments.connections);
     } else if (token == "--workers" && has_value) {
-      arguments.workers = arguments.number(argv[++i]);
+      arguments.number(token, argv[++i], arguments.workers);
     } else if (token == "--json") {
       arguments.json = true;
     } else if (token == "--help" || token == "-h") {
-      arguments.valid = false;
+      arguments.help = true;
       return arguments;
     } else {
       std::cerr << "unrecognised option: " << token << "\n";
@@ -327,12 +334,7 @@ int command_selftest(const Arguments& arguments) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  const Arguments arguments = parse(argc, argv);
-  if (!arguments.valid) {
-    print_usage();
-    return argc < 2 ? 1 : 0;
-  }
+int run(const Arguments& arguments) {
   if (arguments.command == "verify") {
     return command_verify(arguments);
   }
@@ -353,4 +355,19 @@ int main(int argc, char** argv) {
   }
   print_usage();
   return 1;
+}
+
+int main(int argc, char** argv) {
+  const Arguments arguments = parse(argc, argv);
+  if (!arguments.valid || arguments.help) {
+    print_usage();
+    return arguments.valid ? 0 : 1;
+  }
+  const int code = run(arguments);
+  std::cout.flush();
+  if (!std::cout) {
+    std::cerr << "the output could not be written\n";
+    return code == 0 ? 2 : code;
+  }
+  return code;
 }

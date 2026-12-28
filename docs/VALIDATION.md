@@ -67,6 +67,7 @@ so a hang is a defect rather than a skipped test.
 | `test_explain_export.cpp` | deterministic explanations and canonical export |
 | `test_benchmark.cpp` | benchmarks that measure completed work and assert completion |
 | `test_hardening.cpp` | regressions for every defect the adversarial audit found |
+| `contract/test_contract_<subject>.cpp` | one program per subject; each case states one sentence of the contract, `--case NAME` runs one |
 
 ## Crash boundaries exercised
 

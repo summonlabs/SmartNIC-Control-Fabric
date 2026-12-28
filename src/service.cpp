@@ -155,15 +155,6 @@ Result<EvidenceSource> decode_source(const Value& args) noexcept {
   return source;
 }
 
-Value outcome_value(ReasonCode reason, bool duplicate, RecordSequence sequence) {
-  return Value::object({
-      {"duplicate", Value::boolean(duplicate)},
-      {"ok", Value::boolean(true)},
-      {"reason", Value::string(std::string(reason_name(reason)))},
-      {"sequence", Value::uint_value(sequence.value())},
-  });
-}
-
 Value merge(Value::object_type fields) { return Value::object(std::move(fields)); }
 
 [[maybe_unused]] Result<Value> ok_with(Value::object_type fields) {

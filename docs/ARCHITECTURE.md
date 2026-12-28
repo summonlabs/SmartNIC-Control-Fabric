@@ -60,7 +60,8 @@ Every mutating call follows the same five steps:
 2. **Decide.** A pure function of the current state and the request produces a
    `Decision`: accept or refuse, a primary reason code, ordered explanation
    factors, and the entity patches that would be applied.
-3. **Journal.** The decision is encoded as one record, appended and flushed to
+3. **Journal.** The decision is encoded as one record, decoded once the way
+   replay does it, appended and flushed to
    stable storage. Nothing mutable has happened yet, so a write failure is a
    clean refusal.
 4. **Apply.** `Impl::apply` installs the record's patches. This is the only

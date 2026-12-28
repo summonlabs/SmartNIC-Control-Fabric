@@ -5,9 +5,26 @@
 #include "fabric_impl.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
+#include <system_error>
+#include <thread>
 
 #include "sncf/version.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace sncf {
 namespace {
@@ -15,8 +32,17 @@ namespace {
 constexpr std::size_t kMaxEventDetailBytes = 256U;
 
 std::string clamp_text(std::string text) {
+  // System messages come in the encoding of the system; an export is UTF-8.
+  if (!is_valid_utf8(text)) {
+    std::replace_if(
+        text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80U; }, '?');
+  }
   if (text.size() > kMaxEventDetailBytes) {
-    text.resize(kMaxEventDetailBytes);
+    std::size_t end = kMaxEventDetailBytes;
+    while (end > 0U && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+      --end;
+    }
+    text.resize(end);
   }
   return text;
 }
@@ -36,6 +62,55 @@ void upsert_sorted(std::vector<Record>& items, Record record, auto key) {
 constexpr std::string_view kSubjectSep = ":";
 
 }  // namespace
+
+Result<void> StoreOwner::acquire(const std::filesystem::path& directory) noexcept {
+  std::error_code error;
+  std::filesystem::create_directories(directory, error);
+  if (error) {
+    return Status(ReasonCode::RefusedJournalUnavailable, "store directory could not be created");
+  }
+  const std::filesystem::path path = directory / "owner.lock";
+#if defined(_WIN32)
+  // A predecessor that is just ending holds the file for a moment only; a
+  // running coordinator holds it for good.
+  for (int attempt = 0;; ++attempt) {
+    const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      handle_ = reinterpret_cast<std::intptr_t>(handle);
+      return {};
+    }
+    const DWORD code = ::GetLastError();
+    if ((code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED) || attempt >= 10) {
+      return Status(ReasonCode::RefusedJournalUnavailable, "the store is owned by another coordinator");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+#else
+  const int descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (descriptor < 0) {
+    return Status(ReasonCode::RefusedJournalUnavailable, "the store owner file could not be opened");
+  }
+  if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+    (void)::close(descriptor);
+    return Status(ReasonCode::RefusedJournalUnavailable, "the store is owned by another coordinator");
+  }
+  handle_ = descriptor;
+  return {};
+#endif
+}
+
+void StoreOwner::release() noexcept {
+  if (handle_ == -1) {
+    return;
+  }
+#if defined(_WIN32)
+  (void)::CloseHandle(reinterpret_cast<HANDLE>(handle_));
+#else
+  (void)::close(static_cast<int>(handle_));
+#endif
+  handle_ = -1;
+}
 
 std::string subject_of(FunctionInstanceId id) { return "instance:" + std::to_string(id.value()); }
 std::string subject_of(DeviceId id) { return "device:" + std::to_string(id.value()); }
@@ -160,8 +235,12 @@ void Fabric::Impl::emit_event(ReasonCode reason, std::string subject, std::strin
   event.subject = std::move(subject);
   event.detail = clamp_text(std::move(detail));
   if (state.events.size() >= options.config.max_events) {
-    state.events.erase(state.events.begin());
     ++state.counters.events_evicted;
+    if (state.events.empty()) {
+      ++state.counters.events_emitted;
+      return;
+    }
+    state.events.erase(state.events.begin());
   }
   state.events.push_back(std::move(event));
   ++state.counters.events_emitted;
@@ -194,167 +273,198 @@ void Fabric::Impl::note_refusal(const Decision& decision, std::string_view opera
   emit_event(decision.reason, decision.subject, decision.detail);
 }
 
-Result<void> Fabric::Impl::apply(const JournalRecord& record) noexcept {
-  if (state.last_sequence.value() != 0U && record.sequence.value() <= state.last_sequence.value()) {
-    return Status(ReasonCode::RefusedReplayedRecord, "record sequence is not greater than the last applied");
-  }
+Result<RecordPatches> Fabric::Impl::decode_patches(const JournalRecord& record) const noexcept {
   const Value& body = record.body;
   if (!body.is_object()) {
     return Status(ReasonCode::RefusedMalformedInput, "record body must be an object");
   }
-
-  // A record is a set of entity patches. The kind labels the decision for the
-  // explanation and history surfaces; the patches are what replay reproduces.
-  const Value* epoch_value = body.find("epoch");
-  const Value* boot_value = body.find("boot");
-  if (epoch_value != nullptr || boot_value != nullptr) {
-    if (epoch_value == nullptr || boot_value == nullptr) {
-      return Status(ReasonCode::RefusedMissingField, "epoch and boot identity travel together");
+  RecordPatches patches;
+  // Every key is a patch this build knows how to install, or the record is
+  // refused: a skipped key would be a silently different state.
+  for (const auto& field : body.as_object()) {
+    const std::string_view key = field.first;
+    const Value& value = field.second;
+    const auto array_within = [&key, &value](std::size_t bound) -> Result<void> {
+      if (!value.is_array()) {
+        return Status(ReasonCode::RefusedMalformedInput, std::string(key) + " patch must be an array");
+      }
+      if (value.as_array().size() > bound) {
+        return Status(ReasonCode::RefusedOversizedInput,
+                      std::string(key) + " patch exceeds the configured bound");
+      }
+      return {};
+    };
+    if (key == "epoch" || key == "boot") {
+      auto epoch = field_uint(body, "epoch");
+      SNCF_TRY(epoch);
+      auto boot = field_uint(body, "boot");
+      SNCF_TRY(boot);
+      if (epoch.value() == 0U) {
+        return Status(ReasonCode::RefusedNilIdentity, "coordinator epoch must be non-zero");
+      }
+      patches.has_epoch = true;
+      patches.epoch = CoordinatorEpoch::from_value(epoch.value());
+      patches.boot = BootId::from_value(boot.value());
+    } else if (key == "smartnic") {
+      auto decoded = smartnic_from_value(value);
+      SNCF_TRY(decoded);
+      patches.smartnic = std::move(decoded.value());
+    } else if (key == "device") {
+      auto decoded = device_from_value(value);
+      SNCF_TRY(decoded);
+      patches.device = std::move(decoded.value());
+    } else if (key == "package") {
+      auto decoded = package_from_value(value);
+      SNCF_TRY(decoded);
+      patches.package = std::move(decoded.value());
+    } else if (key == "evidence") {
+      auto decoded = capability_evidence_from_value(value);
+      SNCF_TRY(decoded);
+      patches.evidence = std::move(decoded.value());
+    } else if (key == "observation") {
+      auto decoded = observation_from_value(value);
+      SNCF_TRY(decoded);
+      patches.observation = std::move(decoded.value());
+    } else if (key == "lease") {
+      auto decoded = lease_from_value(value);
+      SNCF_TRY(decoded);
+      patches.leases.push_back(decoded.value());
+    } else if (key == "leases") {
+      SNCF_TRY(array_within(options.config.max_leases));
+      for (const auto& entry : value.as_array()) {
+        auto decoded = lease_from_value(entry);
+        SNCF_TRY(decoded);
+        patches.leases.push_back(decoded.value());
+      }
+    } else if (key == "leases_removed") {
+      SNCF_TRY(array_within(options.config.max_leases));
+      for (const auto& entry : value.as_array()) {
+        if (!entry.is_uint()) {
+          return Status(ReasonCode::RefusedMalformedInput, "a removed lease identity must be an integer");
+        }
+        patches.leases_removed.push_back(LeaseId::from_value(entry.as_uint()));
+      }
+    } else if (key == "instance") {
+      auto decoded = instance_from_value(value);
+      SNCF_TRY(decoded);
+      patches.instances.push_back(std::move(decoded.value()));
+    } else if (key == "instances") {
+      SNCF_TRY(array_within(options.config.max_instances));
+      for (const auto& entry : value.as_array()) {
+        auto decoded = instance_from_value(entry);
+        SNCF_TRY(decoded);
+        patches.instances.push_back(std::move(decoded.value()));
+      }
+    } else if (key == "fencing") {
+      SNCF_TRY(array_within(max_fencing_entries(options.config)));
+      for (const auto& entry : value.as_array()) {
+        if (!entry.is_object()) {
+          return Status(ReasonCode::RefusedMalformedInput, "fencing entry must be an object");
+        }
+        auto smartnic = field_uint(entry, "smartnic");
+        SNCF_TRY(smartnic);
+        auto device = field_uint(entry, "device");
+        SNCF_TRY(device);
+        auto port = field_uint(entry, "port");
+        SNCF_TRY(port);
+        auto token = field_uint(entry, "token");
+        SNCF_TRY(token);
+        const auto port16 = narrow_checked<std::uint16_t>(port.value());
+        if (!port16.has_value()) {
+          return Status(ReasonCode::RefusedArithmeticOverflow, "fencing port exceeds 16 bits");
+        }
+        const ExclusiveScope scope{SmartNicId::from_value(smartnic.value()),
+                                   DeviceId::from_value(device.value()), PortId::from_value(*port16)};
+        if (!scope.valid() || token.value() == 0U) {
+          return Status(ReasonCode::RefusedNilIdentity, "fencing entry must name a real scope and token");
+        }
+        patches.fencing.emplace_back(scope, FencingToken::from_value(token.value()));
+      }
+    } else if (key == "alloc") {
+      FabricState probe;
+      SNCF_TRY(apply_allocator(value, probe));
+      patches.alloc = value;
+    } else {
+      return Status(ReasonCode::RefusedUnknownField,
+                    "record body carries an unknown patch: " + std::string(key));
     }
-    auto epoch = field_uint(body, "epoch");
-    SNCF_TRY(epoch);
-    auto boot = field_uint(body, "boot");
-    SNCF_TRY(boot);
-    if (epoch.value() == 0U) {
-      return Status(ReasonCode::RefusedNilIdentity, "coordinator epoch must be non-zero");
-    }
-    state.epoch = CoordinatorEpoch::from_value(epoch.value());
-    state.boot = BootId::from_value(boot.value());
   }
+  return patches;
+}
 
-  if (const Value* value = body.find("smartnic"); value != nullptr) {
-    auto decoded = smartnic_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.smartnics, decoded.value(), [](const SmartNicRecord& r) { return r.id; });
+void Fabric::Impl::install(const JournalRecord& record, RecordPatches patches) noexcept {
+  if (patches.has_epoch) {
+    state.epoch = patches.epoch;
+    state.boot = patches.boot;
   }
-  if (const Value* value = body.find("device"); value != nullptr) {
-    auto decoded = device_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.devices, decoded.value(), [](const DeviceRecord& r) { return r.id; });
+  if (patches.smartnic.has_value()) {
+    upsert_sorted(state.smartnics, std::move(*patches.smartnic), [](const SmartNicRecord& r) { return r.id; });
   }
-  if (const Value* value = body.find("package"); value != nullptr) {
-    auto decoded = package_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.packages, decoded.value(), [](const PackageRecord& r) { return r.id; });
+  if (patches.device.has_value()) {
+    upsert_sorted(state.devices, std::move(*patches.device), [](const DeviceRecord& r) { return r.id; });
   }
-  if (const Value* value = body.find("evidence"); value != nullptr) {
-    auto decoded = capability_evidence_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.capability_evidence, decoded.value(),
+  if (patches.package.has_value()) {
+    upsert_sorted(state.packages, std::move(*patches.package), [](const PackageRecord& r) { return r.id; });
+  }
+  if (patches.evidence.has_value()) {
+    upsert_sorted(state.capability_evidence, std::move(*patches.evidence),
                   [](const CapabilityEvidenceRecord& r) { return r.evidence.device; });
   }
-  if (const Value* value = body.find("observation"); value != nullptr) {
-    auto decoded = observation_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.observations, decoded.value(),
+  if (patches.observation.has_value()) {
+    upsert_sorted(state.observations, std::move(*patches.observation),
                   [](const ObservationRecord& r) { return r.evidence.device; });
   }
-  if (const Value* value = body.find("lease"); value != nullptr) {
-    auto decoded = lease_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.leases, decoded.value(), [](const Lease& l) { return l.id; });
-  }
-  if (const Value* value = body.find("leases"); value != nullptr) {
-    if (!value->is_array()) {
-      return Status(ReasonCode::RefusedMalformedInput, "leases patch must be an array");
-    }
-    if (value->as_array().size() > options.config.max_leases) {
-      return Status(ReasonCode::RefusedOversizedInput, "leases patch exceeds the configured bound");
-    }
-    for (const auto& entry : value->as_array()) {
-      auto decoded = lease_from_value(entry);
-      SNCF_TRY(decoded);
-      upsert_sorted(state.leases, decoded.value(), [](const Lease& l) { return l.id; });
+  for (const auto doomed : patches.leases_removed) {
+    const auto it = std::lower_bound(state.leases.begin(), state.leases.end(), doomed,
+                                     [](const Lease& l, LeaseId key) { return l.id < key; });
+    if (it != state.leases.end() && it->id == doomed) {
+      state.leases.erase(it);
+      ++state.counters.lease_evictions;
     }
   }
-  if (const Value* value = body.find("leases_removed"); value != nullptr) {
-    if (!value->is_array()) {
-      return Status(ReasonCode::RefusedMalformedInput, "leases_removed patch must be an array");
-    }
-    if (value->as_array().size() > options.config.max_leases) {
-      return Status(ReasonCode::RefusedOversizedInput, "leases_removed patch exceeds the configured bound");
-    }
-    for (const auto& entry : value->as_array()) {
-      if (!entry.is_uint()) {
-        return Status(ReasonCode::RefusedMalformedInput, "a removed lease identity must be an integer");
-      }
-      const LeaseId doomed = LeaseId::from_value(entry.as_uint());
-      const auto it = std::lower_bound(state.leases.begin(), state.leases.end(), doomed,
-                                       [](const Lease& l, LeaseId key) { return l.id < key; });
-      if (it != state.leases.end() && it->id == doomed) {
-        state.leases.erase(it);
-        ++state.counters.lease_evictions;
-      }
-    }
+  for (const auto& lease : patches.leases) {
+    upsert_sorted(state.leases, lease, [](const Lease& l) { return l.id; });
   }
-  if (const Value* value = body.find("instance"); value != nullptr) {
-    auto decoded = instance_from_value(*value);
-    SNCF_TRY(decoded);
-    upsert_sorted(state.instances, decoded.value(), [](const InstanceRecord& r) { return r.id; });
+  for (auto& instance : patches.instances) {
+    // The policy generation is supplied with each request; the newest one that
+    // was acted on is the one in force.
+    if (instance.policy_generation.value() > state.policy_generation.value()) {
+      state.policy_generation = instance.policy_generation;
+    }
+    upsert_sorted(state.instances, std::move(instance), [](const InstanceRecord& r) { return r.id; });
   }
-  if (const Value* value = body.find("instances"); value != nullptr) {
-    if (!value->is_array()) {
-      return Status(ReasonCode::RefusedMalformedInput, "instances patch must be an array");
-    }
-    if (value->as_array().size() > options.config.max_instances) {
-      return Status(ReasonCode::RefusedOversizedInput, "instances patch exceeds the configured bound");
-    }
-    for (const auto& entry : value->as_array()) {
-      auto decoded = instance_from_value(entry);
-      SNCF_TRY(decoded);
-      upsert_sorted(state.instances, decoded.value(), [](const InstanceRecord& r) { return r.id; });
-    }
+  for (const auto& entry : patches.fencing) {
+    state.fencing.observe(entry.first, entry.second);
   }
-  if (const Value* value = body.find("fencing"); value != nullptr) {
-    if (!value->is_array()) {
-      return Status(ReasonCode::RefusedMalformedInput, "fencing patch must be an array");
-    }
-    if (value->as_array().size() > options.config.max_leases * 4U + 64U) {
-      return Status(ReasonCode::RefusedOversizedInput, "fencing patch exceeds the configured bound");
-    }
-    for (const auto& entry : value->as_array()) {
-      if (!entry.is_object()) {
-        return Status(ReasonCode::RefusedMalformedInput, "fencing entry must be an object");
-      }
-      auto smartnic = field_uint(entry, "smartnic");
-      SNCF_TRY(smartnic);
-      auto device = field_uint(entry, "device");
-      SNCF_TRY(device);
-      auto port = field_uint(entry, "port");
-      SNCF_TRY(port);
-      auto token = field_uint(entry, "token");
-      SNCF_TRY(token);
-      const auto port16 = narrow_checked<std::uint16_t>(port.value());
-      if (!port16.has_value()) {
-        return Status(ReasonCode::RefusedArithmeticOverflow, "fencing port exceeds 16 bits");
-      }
-      const ExclusiveScope scope{SmartNicId::from_value(smartnic.value()), DeviceId::from_value(device.value()),
-                                 PortId::from_value(*port16)};
-      if (!scope.valid() || token.value() == 0U) {
-        return Status(ReasonCode::RefusedNilIdentity, "fencing entry must name a real scope and token");
-      }
-      state.fencing.observe(scope, FencingToken::from_value(token.value()));
-    }
+  if (patches.alloc.is_object()) {
+    static_cast<void>(apply_allocator(patches.alloc, state));  // checked by decode_patches
   }
-
-  if (const Value* alloc = body.find("alloc"); alloc != nullptr) {
-    SNCF_TRY(apply_allocator(*alloc, state));
-  }
-
   if (record.command.valid()) {
     push_dedupe(record);
   }
   push_history(record);
   state.last_sequence = record.sequence;
-  return {};
 }
 
+Result<void> Fabric::Impl::apply(const JournalRecord& record) noexcept {
+  if (state.last_sequence.value() != 0U && record.sequence.value() <= state.last_sequence.value()) {
+    return Status(ReasonCode::RefusedReplayedRecord, "record sequence is not greater than the last applied");
+  }
+  auto patches = decode_patches(record);
+  SNCF_TRY(patches);
+  install(record, std::move(patches.value()));
+  return {};
+}
 
 std::optional<CommandId> Fabric::Impl::dedupe_floor_for(PrincipalId principal) const noexcept {
   const auto it = std::lower_bound(state.dedupe_floor.begin(), state.dedupe_floor.end(), principal,
                                    [](const auto& entry, PrincipalId key) { return entry.first < key; });
   if (it != state.dedupe_floor.end() && it->first == principal) {
     return it->second;
+  }
+  // Floors that had to give way live on in the entry of the nil principal.
+  if (!state.dedupe_floor.empty() && state.dedupe_floor.front().first.is_nil()) {
+    return state.dedupe_floor.front().second;
   }
   return std::nullopt;
 }
@@ -371,8 +481,17 @@ void Fabric::Impl::raise_dedupe_floor(PrincipalId principal, CommandId command) 
   }
   // The floor table is bounded like every other table; losing the oldest
   // principal's floor is accounted for rather than silent.
-  while (state.dedupe_floor.size() > options.config.max_dedupe_entries && !state.dedupe_floor.empty()) {
-    state.dedupe_floor.erase(state.dedupe_floor.begin());
+  // A full table folds its floors together instead of forgetting one: a replay
+  // may be refused where it was not needed, but it is never executed again.
+  while (state.dedupe_floor.size() > options.config.max_dedupe_entries && state.dedupe_floor.size() > 1U) {
+    if (!state.dedupe_floor.front().first.is_nil()) {
+      state.dedupe_floor.insert(state.dedupe_floor.begin(), {PrincipalId{}, CommandId{}});
+    }
+    const auto folded = state.dedupe_floor.begin() + 1;
+    if (folded->second > state.dedupe_floor.front().second) {
+      state.dedupe_floor.front().second = folded->second;
+    }
+    state.dedupe_floor.erase(folded);
     ++state.counters.dedupe_floor_evictions;
   }
 }
@@ -388,6 +507,15 @@ void Fabric::Impl::push_dedupe(const JournalRecord& record) noexcept {
   entry.outcome = record.outcome;
   entry.subject = record.subject;
   entry.sequence = record.sequence;
+  entry.kind = std::string(record_kind_name(record.kind));
+  if (record.kind == RecordKind::InstanceCreated || record.kind == RecordKind::InstanceReplaced ||
+      record.kind == RecordKind::AttemptDispatched) {
+    if (const Value* instance = record.body.find("instance"); instance != nullptr) {
+      const auto attempt = field_uint(*instance, "current_attempt");
+      const auto narrowed = attempt.ok() ? narrow_checked<std::uint32_t>(attempt.value()) : std::nullopt;
+      entry.attempt = AttemptId::from_value(narrowed.value_or(0U));
+    }
+  }
   state.dedupe.push_back(std::move(entry));
   while (state.dedupe.size() > options.config.max_dedupe_entries && !state.dedupe.empty()) {
     // Remember how far the window has slid for this principal, so a later
@@ -407,19 +535,21 @@ void Fabric::Impl::push_history(const JournalRecord& record) noexcept {
   event.subject = record.subject;
   event.detail = std::string(record_kind_name(record.kind));
   if (state.history.size() >= options.config.max_history) {
-    state.history.erase(state.history.begin());
     ++state.counters.history_evictions;
+    if (state.history.empty()) {
+      return;
+    }
+    state.history.erase(state.history.begin());
   }
   state.history.push_back(std::move(event));
   state.counters.history_entries = state.history.size();
 }
 
-Fabric::Impl::DedupeState Fabric::Impl::dedupe_state(const CommandHeader& header, ReasonCode& outcome,
-                                                     std::string& subject) const noexcept {
+Fabric::Impl::DedupeState Fabric::Impl::dedupe_state(const CommandHeader& header,
+                                                     DedupeEntry& answer) const noexcept {
   for (auto it = state.dedupe.rbegin(); it != state.dedupe.rend(); ++it) {
     if (it->command == header.command && it->principal == header.principal) {
-      outcome = it->outcome;
-      subject = it->subject;
+      answer = *it;
       return DedupeState::Replay;
     }
   }
@@ -428,23 +558,6 @@ Fabric::Impl::DedupeState Fabric::Impl::dedupe_state(const CommandHeader& header
     return DedupeState::BelowFloor;
   }
   return DedupeState::New;
-}
-
-bool Fabric::Impl::dedupe_lookup(const CommandHeader& header, ReasonCode& outcome,
-                                 std::string& subject) const noexcept {
-  return dedupe_state(header, outcome, subject) == DedupeState::Replay;
-}
-
-std::optional<CommandOutcome> Fabric::Impl::dedupe_outcome(const CommandHeader& header) const noexcept {
-  ReasonCode outcome = ReasonCode::Unknown;
-  std::string subject;
-  if (!dedupe_lookup(header, outcome, subject)) {
-    return std::nullopt;
-  }
-  CommandOutcome result;
-  result.reason = outcome;
-  result.duplicate = true;
-  return result;
 }
 
 Result<RecordSequence> Fabric::Impl::commit(const Decision& decision, const CommandHeader& header,
@@ -483,28 +596,23 @@ Result<RecordSequence> Fabric::Impl::commit(const Decision& decision, const Comm
   fields.emplace_back("alloc", Value::object(std::move(allocator)));
   record.body = Value::object(std::move(fields));
 
-  auto appended = journal->append(record.to_value());
+  // What replay would refuse is refused here, before it is durable.
+  auto patches = decode_patches(record);
+  Result<void> appended = patches.ok() ? journal->append(record.to_value()) : Result<void>(patches.status());
   if (!appended.ok()) {
     ++state.counters.commands_refused;
     record_reason(appended.code());
     emit_event(appended.code(), decision.subject, appended.status().detail());
     return appended.status();
   }
-  auto applied = apply(record);
-  if (!applied.ok()) {
-    ++state.counters.internal_apply_failures;
-    record_reason(applied.code());
-    emit_event(ReasonCode::RefusedCommitFailed, decision.subject,
-               "durable record could not be applied in memory: " + applied.status().detail());
-    return applied.status();
-  }
+  install(record, std::move(patches.value()));
+
   ++state.counters.journal_records_appended;
   state.counters.journal_bytes_retained = journal->bytes();
   state.counters.journal_max_records =
       (std::max)(state.counters.journal_max_records, journal->record_count());
   // The decision is durable, so it may now be accounted and published.
   ++state.counters.commands_accepted;
-  state.counters.lease_evictions += decision.lease_evictions;
   remember_decision(make_explanation(decision, std::string(operation), record.at, state.epoch));
   record_reason(decision.reason);
   emit_event(decision.reason, decision.subject, decision.detail);
@@ -515,6 +623,10 @@ Result<void> Fabric::Impl::load_snapshot_state() noexcept {
   auto document = journal->load_snapshot();
   SNCF_TRY(document);
   SNCF_TRY(state_from_value(document.value(), state, options.config));
+  // The header has no checksum of its own; the document says what it covers.
+  if (state.last_sequence.value() != journal->report().snapshot_sequence) {
+    return Status(ReasonCode::RefusedSnapshotCorrupt, "snapshot header and document cover different sequences");
+  }
   state.next_event = 1;
   recovery.resumed_from_snapshot = true;
   recovery.snapshot_sequence = journal->report().snapshot_sequence;
@@ -523,15 +635,23 @@ Result<void> Fabric::Impl::load_snapshot_state() noexcept {
 
 Result<void> Fabric::Impl::replay() noexcept {
   std::uint64_t applied = 0;
-  for (const auto& record : journal->recovered()) {
-    auto result = apply(record);
-    if (!result.ok()) {
-      recovery.disposition = RecoveryDisposition::CorruptRefused;
-      recovery.reason = result.code();
-      recovery.detail = "replay refused a durable record: " + result.status().detail();
-      return result.status();
+  // Without a usable snapshot the records it covered are the only history.
+  std::vector<const std::vector<JournalRecord>*> parts;
+  if (!recovery.resumed_from_snapshot) {
+    parts.push_back(&journal->covered());
+  }
+  parts.push_back(&journal->recovered());
+  for (const auto* part : parts) {
+    for (const auto& record : *part) {
+      auto result = apply(record);
+      if (!result.ok()) {
+        recovery.disposition = RecoveryDisposition::CorruptRefused;
+        recovery.reason = result.code();
+        recovery.detail = "replay refused a durable record: " + result.status().detail();
+        return result.status();
+      }
+      ++applied;
     }
-    ++applied;
   }
   recovery.records_recovered = applied;
   state.counters.journal_records_replayed = applied;
@@ -556,6 +676,11 @@ Result<void> Fabric::Impl::conservative_recovery() noexcept {
     record.subject = std::move(subject);
     body.emplace_back("alloc", allocator_value(state));
     record.body = Value::object(std::move(body));
+    // A full journal refuses commands until it is compacted, and only an open
+    // store can be.
+    if (journal->needs_compaction()) {
+      SNCF_TRY(compact_locked());
+    }
     auto appended = journal->append(record.to_value());
     if (!appended.ok()) {
       return appended.status();
@@ -616,8 +741,12 @@ Result<void> Fabric::Impl::conservative_recovery() noexcept {
   const std::vector<FunctionInstanceId> instance_ids = [this] {
     std::vector<FunctionInstanceId> ids;
     for (const auto& instance : state.instances) {
-      if (instance.authority == AuthorityState::Granted || instance.pending_intent_ambiguous ||
-          instance.lease.valid()) {
+      const bool in_flight =
+          std::any_of(instance.attempts.begin(), instance.attempts.end(), [](const AttemptRecord& attempt) {
+            return attempt.phase == AttemptPhase::Staged || attempt.phase == AttemptPhase::Authorized ||
+                   attempt.phase == AttemptPhase::Dispatched || attempt.phase == AttemptPhase::Acknowledged;
+          });
+      if (instance.authority == AuthorityState::Granted || in_flight || instance.lease.valid()) {
         ids.push_back(instance.id);
       }
     }
@@ -675,6 +804,9 @@ Result<void> Fabric::Impl::conservative_recovery() noexcept {
     if (refreshed == Freshness::PendingReverification) {
       ++state.counters.evidence_left_pending_reverification;
     }
+    if (refreshed == evidence->evidence.envelope.freshness && refreshed == device->capability_freshness) {
+      continue;  // an earlier restart has said so already
+    }
     Value::object_type body;
     body.emplace_back("device", device_to_value(updated_device));
     body.emplace_back("evidence", capability_evidence_to_value(updated_evidence));
@@ -696,6 +828,9 @@ Result<void> Fabric::Impl::conservative_recovery() noexcept {
     if (observation == nullptr || device == nullptr) {
       continue;
     }
+    if (observation->evidence.envelope.freshness == Freshness::PendingReverification && !device->present) {
+      continue;
+    }
     ObservationRecord updated_observation = *observation;
     updated_observation.evidence.envelope.freshness = Freshness::PendingReverification;
     DeviceRecord updated_device = *device;
@@ -713,6 +848,9 @@ Result<void> Fabric::Impl::conservative_recovery() noexcept {
     std::vector<ExclusiveScope> found;
     for (const auto& lease : state.leases) {
       found.push_back(lease.scope);
+    }
+    for (const auto& entry : state.fencing.entries()) {
+      found.push_back(entry.first);
     }
     for (const auto& instance : state.instances) {
       found.push_back(ExclusiveScope{instance.smartnic, instance.device, instance.port});
@@ -791,6 +929,12 @@ Result<void> Fabric::Impl::initialize() noexcept {
   if (!replayed.ok()) {
     return replayed.status();
   }
+  // A snapshot that reaches past the end of the journal belongs to a compaction
+  // that did not finish: the next record has to follow the snapshot.
+  if (recovery.resumed_from_snapshot &&
+      journal->next_sequence().value() <= state.last_sequence.value()) {
+    SNCF_TRY(journal->rewrite(RecordSequence::from_value(state.last_sequence.value() + 1U)));
+  }
   auto recovered = conservative_recovery();
   if (!recovered.ok()) {
     return recovered.status();
@@ -802,6 +946,13 @@ Result<void> Fabric::Impl::initialize() noexcept {
 Result<std::unique_ptr<Fabric>> Fabric::open(Options options) noexcept {
   if (options.store_directory.empty()) {
     return Status(ReasonCode::RefusedJournalUnavailable, "a store directory is required");
+  }
+  if (options.config.max_attempts_per_instance == 0U) {
+    return Status(ReasonCode::RefusedInvalidRange, "an instance needs room for at least one attempt");
+  }
+  auto owner = std::make_unique<StoreOwner>();
+  if (!options.read_only) {
+    SNCF_TRY(owner->acquire(options.store_directory));
   }
   Journal::Options journal_options;
   journal_options.directory = options.store_directory;
@@ -818,6 +969,7 @@ Result<std::unique_ptr<Fabric>> Fabric::open(Options options) noexcept {
     return Status(journal->report().reason, journal->report().detail);
   }
   auto impl = std::make_unique<Impl>(std::move(options), std::move(journal));
+  impl->owner = std::move(owner);
   auto initialized = impl->initialize();
   if (!initialized.ok()) {
     return initialized.status();
@@ -1046,7 +1198,13 @@ Digest256 Fabric::durable_digest() const {
 }
 
 Result<RecordSequence> Fabric::Impl::compact_locked() noexcept {
-  auto written = journal->write_snapshot(state_to_value(state), state.last_sequence);
+  const Value document = state_to_value(state);
+  // The snapshot takes the place of the history, so it is decoded once before.
+  FabricState probe;
+  auto written = state_from_value(document, probe, options.config);
+  if (written.ok()) {
+    written = journal->write_snapshot(document, state.last_sequence);
+  }
   if (!written.ok()) {
     record_reason(written.code());
     emit_event(written.code(), "store", written.status().detail());
@@ -1072,6 +1230,7 @@ void Fabric::shutdown() noexcept {
   }
   impl_->running = false;
   impl_->journal->close();
+  impl_->owner->release();
   impl_->emit_event(ReasonCode::Accepted, "runtime", "shutdown complete");
 }
 

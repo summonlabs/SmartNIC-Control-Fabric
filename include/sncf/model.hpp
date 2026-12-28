@@ -141,6 +141,11 @@ struct DedupeEntry {
   ReasonCode outcome = ReasonCode::Unknown;
   std::string subject;
   RecordSequence sequence;
+  /// The attempt the command dispatched, so that a redelivered activation gets
+  /// its own grant back. Nil for every other command.
+  AttemptId attempt;
+  /// What the command did, by record kind; empty in entries of older snapshots.
+  std::string kind;
 };
 
 // --- events -----------------------------------------------------------------
@@ -293,6 +298,12 @@ struct FabricState {
 
 /// Serializes the full coordinator state. Used for snapshots and canonical
 /// export; the decoder is the exact inverse for every correctness-critical field.
+/// Bound of the fencing ledger: a scope enters it with an instance, and
+/// instances are never removed.
+[[nodiscard]] inline std::size_t max_fencing_entries(const FabricConfig& config) noexcept {
+  return config.max_leases * 4U + config.max_instances + 64U;
+}
+
 [[nodiscard]] Value state_to_value(const FabricState& state);
 
 /// Decodes a state document. Every collection is bounded by the supplied

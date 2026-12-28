@@ -41,6 +41,26 @@ bool is_trusted_execution_source(EvidenceSource source) noexcept {
   return source == EvidenceSource::ExecutionRuntime || source == EvidenceSource::SyntheticFixture;
 }
 
+/// A device-wide scope holds every port of its device, so it meets each of them.
+bool scopes_overlap(const ExclusiveScope& a, const ExclusiveScope& b) noexcept {
+  return a.smartnic == b.smartnic && a.device == b.device &&
+         (a.port == b.port || !a.port.valid() || !b.port.valid());
+}
+
+ExclusiveScope scope_of(const InstanceRecord& instance) noexcept {
+  return ExclusiveScope{instance.smartnic, instance.device, instance.port};
+}
+
+bool is_in_flight(const AttemptRecord& attempt) noexcept {
+  return attempt.phase == AttemptPhase::Staged || attempt.phase == AttemptPhase::Authorized ||
+         attempt.phase == AttemptPhase::Dispatched || attempt.phase == AttemptPhase::Acknowledged;
+}
+
+std::size_t in_flight_attempts(const InstanceRecord& instance) noexcept {
+  return static_cast<std::size_t>(
+      std::count_if(instance.attempts.begin(), instance.attempts.end(), is_in_flight));
+}
+
 bool models_contain(const std::vector<DeviceModelId>& models, DeviceModelId model) noexcept {
   return std::binary_search(models.begin(), models.end(), model);
 }
@@ -65,11 +85,8 @@ Value::array_type fencing_entries(const std::vector<ExclusiveScope>& scopes, con
 // Shared checks
 // ---------------------------------------------------------------------------
 
-Result<void> Fabric::Impl::check_authority(const AuthorityClaim& claim, const InstanceRecord& instance,
-                                           Decision& decision, bool require_authority) const {
-  if (!require_authority) {
-    return {};
-  }
+Result<void> Fabric::Impl::check_authority(PrincipalId principal, const AuthorityClaim& claim,
+                                           const InstanceRecord& instance, Decision& decision) const {
   if (!claim.lease.valid()) {
     decision.refuse(ReasonCode::RefusedNoAuthority, "no lease was presented");
     return Status(decision.reason, decision.detail);
@@ -88,7 +105,7 @@ Result<void> Fabric::Impl::check_authority(const AuthorityClaim& claim, const In
     decision.refuse(ReasonCode::RefusedNoAuthority, "the lease belongs to a different instance");
     return Status(decision.reason, decision.detail);
   }
-  if (claim.principal.valid() && lease->holder != claim.principal) {
+  if (lease->holder != principal || (claim.principal.valid() && lease->holder != claim.principal)) {
     decision.refuse(ReasonCode::RefusedPermissionDenied, "the lease is held by a different principal");
     return Status(decision.reason, decision.detail);
   }
@@ -136,7 +153,6 @@ bool Fabric::Impl::prune_leases(Decision& decision) const {
   const std::size_t removable = state.leases.size() - options.config.max_leases + 1U;
   for (std::size_t index = 0; index < removable && index < candidates.size(); ++index) {
     removals.push_back(Value::uint_value(candidates[index].value()));
-    ++decision.lease_evictions;
   }
   if (removals.empty()) {
     return state.leases.size() < options.config.max_leases;
@@ -174,6 +190,17 @@ const CapabilityEvidenceRecord* Fabric::Impl::live_capability_evidence(const Dev
     case Freshness::Unknown:
       decision.refuse(ReasonCode::RefusedUnknownFreshness, "the freshness of the evidence is unknown");
       return nullptr;
+  }
+  // Fresh when it was accepted; the window is judged at the time of the decision.
+  auto age = evaluate_freshness(evidence->evidence.envelope.observed_at, now(),
+                                options.config.freshness.capability_max_age);
+  if (!age.ok()) {
+    decision.refuse(age.code(), age.status().detail());
+    return nullptr;
+  }
+  if (age.value() != Freshness::Fresh) {
+    decision.refuse(ReasonCode::RefusedExpiredEvidence, "the capability evidence has expired");
+    return nullptr;
   }
   return evidence;
 }
@@ -237,6 +264,11 @@ Result<void> Fabric::Impl::check_compatibility(const InstanceRecord& instance, c
   }
   if (!models_contain(package.supported_models, device->model)) {
     decision.refuse(ReasonCode::RefusedUnsupportedDeviceModel, "the package does not support this device model");
+    return Status(decision.reason, decision.detail);
+  }
+  if (evidence->evidence.model != device->model) {
+    decision.refuse(ReasonCode::RefusedConflictingEvidence,
+                    "the capability evidence describes a different device model");
     return Status(decision.reason, decision.detail);
   }
   if (!evidence->evidence.capabilities.contains_all(package.required_capabilities)) {
@@ -355,6 +387,11 @@ Decision Fabric::Impl::decide_register_device(const RegisterDeviceRequest& reque
       return decision;
     }
     if (request.incarnation.value() == existing->incarnation.value()) {
+      if (request.model != existing->model || serial.value() != existing->serial) {
+        decision.refuse(ReasonCode::RefusedDuplicateIdentity,
+                        "this incarnation is already registered as a different device");
+        return decision;
+      }
       decision.kind = RecordKind::DeviceRegistered;
       decision.subject = subject_of(existing->id);
       decision.accept = true;
@@ -408,7 +445,9 @@ Decision Fabric::Impl::decide_register_device(const RegisterDeviceRequest& reque
         continue;
       }
       InstanceRecord updated = instance;
-      updated.lifecycle = LifecycleState::Stale;
+      if (is_legal_lifecycle_transition(instance.lifecycle, LifecycleState::Stale)) {
+        updated.lifecycle = LifecycleState::Stale;
+      }
       updated.authority = AuthorityState::Revoked;
       updated.lease = LeaseId{};
       updated.freshness = Freshness::Stale;
@@ -522,6 +561,19 @@ Decision Fabric::Impl::decide_register_package(const RegisterPackageRequest& req
                       "the same package name and version already exists with a different digest");
       return decision;
     }
+    if (package.supported_models != models || package.required_capabilities != *capabilities ||
+        package.min_capability_generation != request.min_capability_generation ||
+        package.compatibility.min != request.compatibility.min ||
+        package.compatibility.max != request.compatibility.max ||
+        !(package.min_firmware == request.min_firmware) || package.demand.ports != request.demand.ports ||
+        package.demand.queues != request.demand.queues ||
+        package.demand.memory_bytes != request.demand.memory_bytes ||
+        package.exclusive_scope != request.exclusive_scope ||
+        package.layout_revision != request.layout_revision) {
+      decision.refuse(ReasonCode::RefusedDuplicateIdentity,
+                      "the same package name and version already exists with different requirements");
+      return decision;
+    }
     decision.kind = RecordKind::PackageRegistered;
     decision.subject = subject_of(package.id);
     decision.accept = true;
@@ -627,6 +679,13 @@ Decision Fabric::Impl::decide_capability_evidence(const CapabilityEvidenceReques
   if (request.capability_generation.value() < device->capability_generation.value()) {
     decision.refuse(ReasonCode::RefusedStaleGeneration,
                     "the report carries a capability generation older than the recorded one");
+    return decision;
+  }
+  if (const auto* stored = state.find_capability_evidence(request.device);
+      stored != nullptr && stored->evidence.incarnation == request.incarnation &&
+      stored->evidence.envelope.observed_at.value() <= at.value() &&
+      request.observed_at.value() < stored->evidence.envelope.observed_at.value()) {
+    decision.refuse(ReasonCode::RefusedStaleEvidence, "a newer capability report was already accepted");
     return decision;
   }
   auto capabilities = CapabilityMask::from_codes(request.capabilities);
@@ -741,6 +800,14 @@ Decision Fabric::Impl::decide_observation(const ObservationRequest& request) con
     decision.refuse(ReasonCode::RefusedStaleGeneration, "the observation is older than the recorded generation");
     return decision;
   }
+  // A late report must not bring back a device that was seen gone since.
+  if (const auto* stored = state.find_observation(request.device);
+      stored != nullptr && stored->evidence.incarnation == request.incarnation &&
+      stored->evidence.envelope.observed_at.value() <= at.value() &&
+      request.observed_at.value() < stored->evidence.envelope.observed_at.value()) {
+    decision.refuse(ReasonCode::RefusedStaleEvidence, "a newer observation was already accepted");
+    return decision;
+  }
 
   std::uint64_t next_evidence = 0;
   if (!add_checked<std::uint64_t>(state.next_evidence, 1U, next_evidence)) {
@@ -817,6 +884,11 @@ Decision Fabric::Impl::decide_reverify(const ReverifyEvidenceRequest& request) c
     decision.refuse(ReasonCode::RefusedMissingEvidence, "there is no persisted capability evidence to revalidate");
     return decision;
   }
+  if (evidence->evidence.incarnation != device->incarnation) {
+    decision.refuse(ReasonCode::RefusedStaleDeviceIncarnation,
+                    "the persisted evidence describes an older device incarnation");
+    return decision;
+  }
   const TimestampNs at = now();
   auto freshness = evaluate_freshness(request.observed_at, at, options.config.freshness.capability_max_age);
   if (!freshness.ok()) {
@@ -827,8 +899,16 @@ Decision Fabric::Impl::decide_reverify(const ReverifyEvidenceRequest& request) c
     decision.refuse(ReasonCode::RefusedExpiredEvidence, "the revalidating report is older than the freshness window");
     return decision;
   }
+  const auto stored_age = evaluate_freshness(evidence->evidence.envelope.observed_at, at,
+                                             options.config.freshness.capability_max_age);
+  if (evidence->evidence.envelope.observed_at.value() <= at.value() &&
+      request.observed_at.value() < evidence->evidence.envelope.observed_at.value()) {
+    decision.refuse(ReasonCode::RefusedStaleEvidence, "a newer capability report was already accepted");
+    return decision;
+  }
   if (evidence->evidence.envelope.freshness == Freshness::Fresh &&
-      evidence->evidence.envelope.accepted_epoch == state.epoch) {
+      evidence->evidence.envelope.accepted_epoch == state.epoch && stored_age.ok() &&
+      stored_age.value() == Freshness::Fresh) {
     decision.kind = RecordKind::EvidenceReverified;
     decision.subject = subject_of(request.device);
     decision.accept = true;
@@ -898,8 +978,20 @@ Decision Fabric::Impl::decide_acquire(const AcquireAuthorityRequest& request) co
     return decision;
   }
   const TimestampNs at = now();
+  // As at activation: an instance keeps its scope until its authority is taken
+  // back, also when its lease has run out.
+  for (const auto& other : state.instances) {
+    if (other.id != instance->id && other.authority == AuthorityState::Granted &&
+        scopes_overlap(scope_of(other), request.scope)) {
+      const Lease* held = state.find_lease(other.lease);
+      const bool live = held != nullptr && held->is_live(at, state.epoch);
+      decision.refuse(live ? ReasonCode::RefusedLeaseHeldByOther : ReasonCode::RefusedScopeConflict,
+                      "another function instance owns this scope");
+      return decision;
+    }
+  }
   for (const auto& lease : state.leases) {
-    if (lease.revoked || !(lease.scope == request.scope)) {
+    if (lease.revoked || !scopes_overlap(lease.scope, request.scope)) {
       continue;
     }
     if (at.value() >= lease.expires_at.value()) {
@@ -915,6 +1007,7 @@ Decision Fabric::Impl::decide_acquire(const AcquireAuthorityRequest& request) co
       decision.activation.token = lease.token;
       decision.activation.instance = request.instance;
       decision.activation.scope = request.scope;
+      decision.activation.expires_at = lease.expires_at;
       decision.note_with_generation(ReasonCode::AcceptedNoChange, decision.subject,
                                     "a live lease already covers this scope", lease.token.value());
       decision.body.emplace_back("lease", lease_to_value(lease));
@@ -1032,6 +1125,10 @@ Decision Fabric::Impl::decide_release(const ReleaseAuthorityRequest& request) co
     decision.refuse(ReasonCode::RefusedNoAuthority, "the lease belongs to a different instance");
     return decision;
   }
+  if (lease->holder != request.header.principal) {
+    decision.refuse(ReasonCode::RefusedPermissionDenied, "the lease is held by a different principal");
+    return decision;
+  }
   if (lease->revoked) {
     decision.kind = RecordKind::AuthorityRevoked;
     decision.accept = true;
@@ -1135,6 +1232,10 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
       decision.refuse(ReasonCode::RefusedStaleDeviceIncarnation, "the instance is bound to an older incarnation");
       return decision;
     }
+    if (!(scope_of(*existing) == scope)) {
+      decision.refuse(ReasonCode::RefusedLeaseScopeMismatch, "the instance is bound to another scope");
+      return decision;
+    }
   } else if (state.instances.size() >= options.config.max_instances) {
     decision.refuse(ReasonCode::RefusedCapacityExceeded, "the instance registry is full");
     return decision;
@@ -1147,13 +1248,13 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
     if (other.authority != AuthorityState::Granted) {
       continue;
     }
-    if (ExclusiveScope{other.smartnic, other.device, other.port} == scope) {
+    if (scopes_overlap(scope_of(other), scope)) {
       decision.refuse(ReasonCode::RefusedScopeConflict, "another function instance owns this scope");
       return decision;
     }
   }
   for (const auto& lease : state.leases) {
-    if (lease.revoked || !(lease.scope == scope) || at.value() >= lease.expires_at.value()) {
+    if (lease.revoked || !scopes_overlap(lease.scope, scope) || at.value() >= lease.expires_at.value()) {
       continue;
     }
     if (existing != nullptr && lease.instance == existing->id) {
@@ -1165,7 +1266,7 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
 
   if (existing != nullptr) {
     if (!for_plan) {
-      auto authority = check_authority(request.claim, *existing, decision, true);
+      auto authority = check_authority(request.header.principal, request.claim, *existing, decision);
       if (!authority.ok()) {
         return decision;
       }
@@ -1188,14 +1289,7 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
     }
     // Only attempts still awaiting an enforcement-side report occupy the bound.
     // A settled attempt is finished work even when it can still be verified.
-    std::size_t in_flight = 0;
-    for (const auto& attempt : existing->attempts) {
-      if (attempt.phase == AttemptPhase::Staged || attempt.phase == AttemptPhase::Authorized ||
-          attempt.phase == AttemptPhase::Dispatched || attempt.phase == AttemptPhase::Acknowledged) {
-        ++in_flight;
-      }
-    }
-    if (in_flight >= options.config.max_concurrent_attempts_per_instance) {
+    if (in_flight_attempts(*existing) >= options.config.max_concurrent_attempts_per_instance) {
       decision.refuse(ReasonCode::RefusedPendingAttemptLimit,
                       "the bounded number of in-flight attempts for this instance is reached");
       return decision;
@@ -1210,14 +1304,15 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
     target.device = request.device;
     target.incarnation = request.incarnation;
     target.package = request.package;
-    target.port = request.port;
+    target.port = scope.port;
     target.queue = request.queue;
   }
   auto compatibility = check_compatibility(target, *package, decision);
   if (!compatibility.ok()) {
     return decision;
   }
-  if (request.policy_generation.valid() && request.policy_generation != state.policy_generation) {
+  if (request.policy_generation.valid() &&
+      request.policy_generation.value() < state.policy_generation.value()) {
     decision.refuse(ReasonCode::RefusedSupersededGeneration,
                     "the request was formed under a superseded policy generation");
     return decision;
@@ -1262,7 +1357,8 @@ Decision Fabric::Impl::decide_activate(const ActivateRequest& request, bool for_
   updated.smartnic = request.smartnic;
   updated.device = request.device;
   updated.incarnation = request.incarnation;
-  updated.port = request.port;
+  // The instance is recorded under the scope its lease covers.
+  updated.port = scope.port;
   updated.queue = request.queue;
   updated.package = request.package;
   if (replaces) {
@@ -1694,10 +1790,15 @@ Decision Fabric::Impl::decide_effect(const EffectReportRequest& request) const {
 // Intent: quiesce, withdraw, rollback
 // ---------------------------------------------------------------------------
 
-Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const AuthorityClaim& claim,
-                                     DesiredState desired, ReasonCode reason, bool rollback) const {
+Decision Fabric::Impl::decide_intent(const CommandHeader& header, FunctionInstanceId instance_id,
+                                     const AuthorityClaim& claim, DesiredState desired, ReasonCode reason,
+                                     bool rollback) const {
   Decision decision;
   decision.subject = "instance:new";
+  if (!header.command.valid() || !header.principal.valid()) {
+    decision.refuse(ReasonCode::RefusedNilIdentity, "command and principal ids must be non-zero");
+    return decision;
+  }
   const TimestampNs at = now();
   const InstanceRecord* instance = state.find_instance(instance_id);
   if (instance == nullptr) {
@@ -1705,7 +1806,7 @@ Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const Autho
     return decision;
   }
   decision.subject = subject_of(instance_id);
-  auto authority = check_authority(claim, *instance, decision, true);
+  auto authority = check_authority(header.principal, claim, *instance, decision);
   if (!authority.ok()) {
     return decision;
   }
@@ -1717,6 +1818,16 @@ Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const Autho
     if (!is_effect_claim(instance->lifecycle)) {
       decision.refuse(ReasonCode::RefusedIllegalTransition,
                       "rollback requires a settled applied or verified deployment");
+      return decision;
+    }
+    if (instance->pending_intent_ambiguous) {
+      decision.refuse(ReasonCode::RefusedAmbiguousPendingReverification,
+                      "the previous activation crossed a crash boundary and has not been reverified");
+      return decision;
+    }
+    if (in_flight_attempts(*instance) >= options.config.max_concurrent_attempts_per_instance) {
+      decision.refuse(ReasonCode::RefusedPendingAttemptLimit,
+                      "the bounded number of in-flight attempts for this instance is reached");
       return decision;
     }
     const PackageRecord* package = state.find_package(instance->previous_package);
@@ -1857,6 +1968,17 @@ Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const Autho
 // Public operations
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// Entries of older snapshots do not say what they answer.
+bool answers(const DedupeEntry& entry, std::initializer_list<RecordKind> kinds) noexcept {
+  return entry.kind.empty() || std::any_of(kinds.begin(), kinds.end(), [&entry](RecordKind kind) {
+           return entry.kind == record_kind_name(kind);
+         });
+}
+
+}  // namespace
+
 #define SNCF_IMPL_GUARD()                                                                     \
   ++state.counters.commands_considered;                                                       \
   if (!running) {                                                                             \
@@ -1866,19 +1988,29 @@ Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const Autho
     return Status(ReasonCode::RefusedShuttingDown, "the runtime is shutting down");           \
   }
 
-#define SNCF_IMPL_DEDUPE(header, outcome_ref, result_value, assign_identity)                   \
+/// `kinds` are the record kinds the operation writes: a command identity that did
+/// something else is not a redelivery of this one.
+#define SNCF_IMPL_DEDUPE(header, kinds, outcome_ref, result_value, assign_identity)            \
   {                                                                                           \
-    ReasonCode replay_reason = ReasonCode::Unknown;                                           \
-    std::string replay_subject;                                                               \
-    const DedupeState dedupe = dedupe_state(header, replay_reason, replay_subject);            \
+    DedupeEntry replay;                                                                       \
+    const DedupeState dedupe = dedupe_state(header, replay);                                   \
+    if (dedupe == DedupeState::Replay && !answers(replay, kinds)) {                            \
+      ++state.counters.commands_refused;                                                      \
+      record_reason(ReasonCode::RefusedDuplicateIdentity);                                    \
+      emit_event(ReasonCode::RefusedDuplicateIdentity, replay.subject,                        \
+                 "the command identity was used by a different operation");                   \
+      return Status(ReasonCode::RefusedDuplicateIdentity,                                     \
+                    "the command identity was used by a different operation");                \
+    }                                                                                         \
     if (dedupe == DedupeState::Replay) {                                                      \
       ++state.counters.commands_deduplicated;                                                 \
       record_reason(ReasonCode::AcceptedIdempotentReplay);                                    \
-      emit_event(ReasonCode::AcceptedIdempotentReplay, replay_subject,                        \
+      emit_event(ReasonCode::AcceptedIdempotentReplay, replay.subject,                        \
                  "duplicate delivery of an already applied command");                         \
-      outcome_ref.reason = replay_reason;                                                     \
+      outcome_ref.reason = replay.outcome;                                                    \
+      outcome_ref.sequence = replay.sequence;                                                 \
       outcome_ref.duplicate = true;                                                           \
-      assign_identity(replay_subject);                                                        \
+      assign_identity(replay);                                                                \
       return result_value;                                                                    \
     }                                                                                         \
     if (dedupe == DedupeState::BelowFloor) {                                                  \
@@ -1896,9 +2028,10 @@ Decision Fabric::Impl::decide_intent(FunctionInstanceId instance_id, const Autho
 Result<SmartNicRegistration> Fabric::Impl::register_smartnic(RegisterSmartNicRequest request) noexcept {
   SNCF_IMPL_GUARD();
   SmartNicRegistration result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string& subject) {
-    result.id = id_from_subject<SmartNicId>(subject, "smartnic");
-  });
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::SmartNicRegistered}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     result.id = id_from_subject<SmartNicId>(entry.subject, "smartnic");
+                   });
   const Decision decision = decide_register_smartnic(request);
   if (!decision.accept) {
     note_refusal(decision, "register_smartnic");
@@ -1915,9 +2048,10 @@ Result<SmartNicRegistration> Fabric::Impl::register_smartnic(RegisterSmartNicReq
 Result<DeviceRegistration> Fabric::Impl::register_device(RegisterDeviceRequest request) noexcept {
   SNCF_IMPL_GUARD();
   DeviceRegistration result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string& subject) {
-    result.id = id_from_subject<DeviceId>(subject, "device");
-  });
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::DeviceRegistered}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     result.id = id_from_subject<DeviceId>(entry.subject, "device");
+                   });
   const Decision decision = decide_register_device(request);
   if (!decision.accept) {
     note_refusal(decision, "register_device");
@@ -1934,9 +2068,10 @@ Result<DeviceRegistration> Fabric::Impl::register_device(RegisterDeviceRequest r
 Result<PackageRegistration> Fabric::Impl::register_package(RegisterPackageRequest request) noexcept {
   SNCF_IMPL_GUARD();
   PackageRegistration result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string& subject) {
-    result.id = id_from_subject<FunctionPackageId>(subject, "package");
-  });
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::PackageRegistered}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     result.id = id_from_subject<FunctionPackageId>(entry.subject, "package");
+                   });
   const Decision decision = decide_register_package(request);
   if (!decision.accept) {
     note_refusal(decision, "register_package");
@@ -1954,10 +2089,16 @@ Result<EvidenceAcceptance> Fabric::Impl::submit_capability_evidence(
     CapabilityEvidenceRequest request) noexcept {
   SNCF_IMPL_GUARD();
   EvidenceAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
-  if (state.find_capability_evidence(request.device) != nullptr) {
-    ++state.counters.evidence_superseded;
-  }
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::CapabilityEvidenceAccepted}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     // The evidence is only answered with while it is the one of this command.
+                     const auto* stored = state.find_capability_evidence(request.device);
+                     if (stored != nullptr && stored->sequence == entry.sequence) {
+                       result.id = stored->evidence.envelope.id;
+                       result.freshness = stored->evidence.envelope.freshness;
+                     }
+                   });
+  const bool supersedes = state.find_capability_evidence(request.device) != nullptr;
   const Decision decision = decide_capability_evidence(request);
   if (!decision.accept) {
     note_refusal(decision, "submit_capability_evidence");
@@ -1965,6 +2106,9 @@ Result<EvidenceAcceptance> Fabric::Impl::submit_capability_evidence(
   }
   auto committed = commit(decision, request.header, decision.reason, "submit_capability_evidence");
   SNCF_TRY(committed);
+  if (supersedes) {
+    ++state.counters.evidence_superseded;
+  }
   ++state.counters.evidence_accepted;
   result.outcome.reason = decision.reason;
   result.outcome.sequence = committed.value();
@@ -1979,7 +2123,15 @@ Result<EvidenceAcceptance> Fabric::Impl::submit_capability_evidence(
 Result<EvidenceAcceptance> Fabric::Impl::submit_observation(ObservationRequest request) noexcept {
   SNCF_IMPL_GUARD();
   EvidenceAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::ObservationAccepted}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     // The evidence is only answered with while it is the one of this command.
+                     const auto* stored = state.find_observation(request.device);
+                     if (stored != nullptr && stored->sequence == entry.sequence) {
+                       result.id = stored->evidence.envelope.id;
+                       result.freshness = stored->evidence.envelope.freshness;
+                     }
+                   });
   const Decision decision = decide_observation(request);
   if (!decision.accept) {
     note_refusal(decision, "submit_observation");
@@ -2001,7 +2153,14 @@ Result<EvidenceAcceptance> Fabric::Impl::submit_observation(ObservationRequest r
 Result<EvidenceAcceptance> Fabric::Impl::reverify_evidence(ReverifyEvidenceRequest request) noexcept {
   SNCF_IMPL_GUARD();
   EvidenceAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::EvidenceReverified}), result.outcome, result,
+                   [&](const DedupeEntry&) {
+                     const auto* stored = state.find_capability_evidence(request.device);
+                     if (stored != nullptr) {
+                       result.id = stored->evidence.envelope.id;
+                       result.freshness = stored->evidence.envelope.freshness;
+                     }
+                   });
   const Decision decision = decide_reverify(request);
   if (!decision.accept) {
     note_refusal(decision, "reverify_evidence");
@@ -2025,7 +2184,14 @@ Result<EvidenceAcceptance> Fabric::Impl::reverify_evidence(ReverifyEvidenceReque
 Result<AuthorityGrant> Fabric::Impl::acquire_authority(AcquireAuthorityRequest request) noexcept {
   SNCF_IMPL_GUARD();
   AuthorityGrant result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::AuthorityGranted}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     result.lease = id_from_subject<LeaseId>(entry.subject, "lease");
+                     if (const Lease* lease = state.find_lease(result.lease); lease != nullptr) {
+                       result.token = lease->token;
+                       result.expires_at = lease->expires_at;
+                     }
+                   });
   const Decision decision = decide_acquire(request);
   if (!decision.accept) {
     note_refusal(decision, "acquire_authority");
@@ -2047,7 +2213,8 @@ Result<AuthorityGrant> Fabric::Impl::acquire_authority(AcquireAuthorityRequest r
 Result<CommandOutcome> Fabric::Impl::release_authority(ReleaseAuthorityRequest request) noexcept {
   SNCF_IMPL_GUARD();
   CommandOutcome result;
-  SNCF_IMPL_DEDUPE(request.header, result, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::AuthorityRevoked}), result, result,
+                   [&](const DedupeEntry&) {});
   const Decision decision = decide_release(request);
   if (!decision.accept) {
     note_refusal(decision, "release_authority");
@@ -2066,7 +2233,25 @@ Result<CommandOutcome> Fabric::Impl::release_authority(ReleaseAuthorityRequest r
 Result<ActivationGrant> Fabric::Impl::activate(ActivateRequest request) noexcept {
   SNCF_IMPL_GUARD();
   ActivationGrant result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header,
+                   (std::initializer_list<RecordKind>{RecordKind::InstanceCreated, RecordKind::InstanceReplaced,
+                                                      RecordKind::AttemptDispatched}),
+                   result.outcome, result, [&](const DedupeEntry& entry) {
+                     result.instance = id_from_subject<FunctionInstanceId>(entry.subject, "instance");
+                     result.attempt = entry.attempt;
+                     const InstanceRecord* instance = state.find_instance(result.instance);
+                     if (instance == nullptr) {
+                       return;
+                     }
+                     result.scope = scope_of(*instance);
+                     for (const auto& attempt : instance->attempts) {
+                       if (attempt.id == entry.attempt) {
+                         result.generation = attempt.deployment_generation;
+                         result.token = attempt.token;
+                         result.lease = attempt.lease;
+                       }
+                     }
+                   });
   const Decision decision = decide_activate(request, false);
   if (!decision.accept) {
     note_refusal(decision, "activate");
@@ -2096,7 +2281,8 @@ Result<ActivationGrant> Fabric::Impl::activate(ActivateRequest request) noexcept
 Result<CommandOutcome> Fabric::Impl::acknowledge(AcknowledgeRequest request) noexcept {
   SNCF_IMPL_GUARD();
   CommandOutcome result;
-  SNCF_IMPL_DEDUPE(request.header, result, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::AttemptSettled}), result, result,
+                   [&](const DedupeEntry&) {});
   const Decision decision = decide_acknowledge(request);
   if (!decision.accept) {
     note_refusal(decision, "acknowledge");
@@ -2112,7 +2298,8 @@ Result<CommandOutcome> Fabric::Impl::acknowledge(AcknowledgeRequest request) noe
 Result<CommandOutcome> Fabric::Impl::report_effect(EffectReportRequest request) noexcept {
   SNCF_IMPL_GUARD();
   CommandOutcome result;
-  SNCF_IMPL_DEDUPE(request.header, result, result, [&](const std::string&) {});
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::AttemptSettled}), result, result,
+                   [&](const DedupeEntry&) {});
   const std::vector<FunctionInstanceId> ambiguous_before = [this] {
     std::vector<FunctionInstanceId> ids;
     for (const auto& instance : state.instances) {
@@ -2147,8 +2334,17 @@ Result<CommandOutcome> Fabric::Impl::report_effect(EffectReportRequest request) 
 Result<IntentAcceptance> Fabric::Impl::request_quiesce(QuiesceRequest request) noexcept {
   SNCF_IMPL_GUARD();
   IntentAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
-  const Decision decision = decide_intent(request.instance, request.claim, DesiredState::Quiesced,
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::IntentRecorded}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     const InstanceRecord* instance =
+                         state.find_instance(id_from_subject<FunctionInstanceId>(entry.subject, "instance"));
+                     if (instance != nullptr) {
+                       result.desired = instance->desired;
+                       result.lifecycle = instance->lifecycle;
+                       result.authority = instance->authority;
+                     }
+                   });
+  const Decision decision = decide_intent(request.header, request.instance, request.claim, DesiredState::Quiesced,
                                           request.reason, false);
   if (!decision.accept) {
     note_refusal(decision, "request_quiesce");
@@ -2156,6 +2352,7 @@ Result<IntentAcceptance> Fabric::Impl::request_quiesce(QuiesceRequest request) n
   }
   auto committed = commit(decision, request.header, decision.reason, "request_quiesce");
   SNCF_TRY(committed);
+  state.counters.attempt_history_evictions += decision.attempt_history_evictions;
   const InstanceRecord* instance = state.find_instance(request.instance);
   if (instance != nullptr) {
     result.desired = instance->desired;
@@ -2170,8 +2367,17 @@ Result<IntentAcceptance> Fabric::Impl::request_quiesce(QuiesceRequest request) n
 Result<IntentAcceptance> Fabric::Impl::request_withdraw(WithdrawRequest request) noexcept {
   SNCF_IMPL_GUARD();
   IntentAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
-  const Decision decision = decide_intent(request.instance, request.claim, DesiredState::Withdrawn,
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::IntentRecorded}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     const InstanceRecord* instance =
+                         state.find_instance(id_from_subject<FunctionInstanceId>(entry.subject, "instance"));
+                     if (instance != nullptr) {
+                       result.desired = instance->desired;
+                       result.lifecycle = instance->lifecycle;
+                       result.authority = instance->authority;
+                     }
+                   });
+  const Decision decision = decide_intent(request.header, request.instance, request.claim, DesiredState::Withdrawn,
                                           request.reason, false);
   if (!decision.accept) {
     note_refusal(decision, "request_withdraw");
@@ -2179,7 +2385,10 @@ Result<IntentAcceptance> Fabric::Impl::request_withdraw(WithdrawRequest request)
   }
   auto committed = commit(decision, request.header, decision.reason, "request_withdraw");
   SNCF_TRY(committed);
-  ++state.counters.instances_withdrawn;
+  state.counters.attempt_history_evictions += decision.attempt_history_evictions;
+  if (decision.reason == ReasonCode::Accepted) {
+    ++state.counters.instances_withdrawn;
+  }
   const InstanceRecord* instance = state.find_instance(request.instance);
   if (instance != nullptr) {
     result.desired = instance->desired;
@@ -2194,8 +2403,17 @@ Result<IntentAcceptance> Fabric::Impl::request_withdraw(WithdrawRequest request)
 Result<IntentAcceptance> Fabric::Impl::request_rollback(RollbackRequest request) noexcept {
   SNCF_IMPL_GUARD();
   IntentAcceptance result;
-  SNCF_IMPL_DEDUPE(request.header, result.outcome, result, [&](const std::string&) {});
-  const Decision decision = decide_intent(request.instance, request.claim, DesiredState::Active,
+  SNCF_IMPL_DEDUPE(request.header, (std::initializer_list<RecordKind>{RecordKind::IntentRecorded}), result.outcome, result,
+                   [&](const DedupeEntry& entry) {
+                     const InstanceRecord* instance =
+                         state.find_instance(id_from_subject<FunctionInstanceId>(entry.subject, "instance"));
+                     if (instance != nullptr) {
+                       result.desired = instance->desired;
+                       result.lifecycle = instance->lifecycle;
+                       result.authority = instance->authority;
+                     }
+                   });
+  const Decision decision = decide_intent(request.header, request.instance, request.claim, DesiredState::Active,
                                           ReasonCode::Accepted, true);
   if (!decision.accept) {
     note_refusal(decision, "request_rollback");
@@ -2203,6 +2421,7 @@ Result<IntentAcceptance> Fabric::Impl::request_rollback(RollbackRequest request)
   }
   auto committed = commit(decision, request.header, decision.reason, "request_rollback");
   SNCF_TRY(committed);
+  state.counters.attempt_history_evictions += decision.attempt_history_evictions;
   ++state.counters.attempts_staged;
   const InstanceRecord* instance = state.find_instance(request.instance);
   if (instance != nullptr) {

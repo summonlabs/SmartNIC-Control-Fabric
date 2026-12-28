@@ -824,13 +824,20 @@ Result<Lease> lease_from_value(const Value& value) noexcept {
 namespace {
 
 Value dedupe_to_value(const DedupeEntry& entry) {
-  return Value::object({
+  Value::object_type fields{
       field_u64("command", entry.command.value()),
       {"outcome", Value::string(std::string(reason_name(entry.outcome)))},
       field_u64("principal", entry.principal.value()),
       field_u64("sequence", entry.sequence.value()),
       {"subject", Value::string(entry.subject)},
-  });
+  };
+  if (entry.attempt.valid()) {
+    fields.push_back(field_u64("attempt", entry.attempt.value()));
+  }
+  if (!entry.kind.empty()) {
+    fields.emplace_back("kind", Value::string(entry.kind));
+  }
+  return Value::object(std::move(fields));
 }
 
 Result<DedupeEntry> dedupe_from_value(const Value& value) noexcept {
@@ -856,6 +863,20 @@ Result<DedupeEntry> dedupe_from_value(const Value& value) noexcept {
   auto subject = field_string(value, "subject");
   SNCF_TRY(subject);
   entry.subject = subject.value();
+  if (value.find("attempt") != nullptr) {
+    auto attempt = field_uint(value, "attempt");
+    SNCF_TRY(attempt);
+    const auto attempt32 = narrow_checked<std::uint32_t>(attempt.value());
+    if (!attempt32.has_value()) {
+      return Status(ReasonCode::RefusedArithmeticOverflow, "dedupe attempt exceeds 32 bits");
+    }
+    entry.attempt = AttemptId::from_value(*attempt32);
+  }
+  if (value.find("kind") != nullptr) {
+    auto kind = field_string(value, "kind");
+    SNCF_TRY(kind);
+    entry.kind = kind.value();
+  }
   return entry;
 }
 
@@ -1123,7 +1144,7 @@ Result<void> state_from_value(const Value& value, FabricState& state, const Fabr
 
   auto fencing = field_array(value, "fencing");
   SNCF_TRY(fencing);
-  if (fencing.value()->size() > config.max_leases * 4U + 64U) {
+  if (fencing.value()->size() > max_fencing_entries(config)) {
     return Status(ReasonCode::RefusedOversizedInput, "fencing ledger exceeds the configured bound");
   }
   for (const auto& entry : *fencing.value()) {

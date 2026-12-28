@@ -6,6 +6,14 @@
 #include <string>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <process.h>
 #else
 #include <sys/wait.h>
@@ -67,18 +75,38 @@ int run_self_child(const std::vector<std::string>& args) {
 #endif
 }
 
+namespace {
+
+/// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+}  // namespace
+
 int run_all(int argc, char** argv) {
+  bind_children_to_this_process();
   const char* filter = nullptr;
+  const char* only = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
       filter = argv[++i];
+    } else if (std::strcmp(argv[i], "--case") == 0 && i + 1 < argc) {
+      only = argv[++i];
     }
   }
   std::size_t passed = 0;
   std::size_t failed = 0;
   std::size_t skipped = 0;
   for (const auto& test : registry()) {
-    if (filter != nullptr && std::string(test.name).find(filter) == std::string::npos) {
+    if ((filter != nullptr && std::string(test.name).find(filter) == std::string::npos) ||
+        (only != nullptr && std::strcmp(test.name, only) != 0)) {
       ++skipped;
       continue;
     }
@@ -102,6 +130,9 @@ int run_all(int argc, char** argv) {
   std::printf("\n%zu passed, %zu failed, %zu filtered out, %zu total\n", passed, failed, skipped,
               registry().size());
   std::fflush(stdout);
+  if (only != nullptr && passed + failed == 0) {
+    return 2;
+  }
   return failed == 0 ? 0 : 1;
 }
 

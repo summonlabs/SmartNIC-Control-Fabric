@@ -11,8 +11,6 @@ namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
 
-bool is_control(char c) noexcept { return static_cast<unsigned char>(c) < 0x20U; }
-
 void append_utf8(std::string& out, std::uint32_t code_point) {
   if (code_point <= 0x7FU) {
     out.push_back(static_cast<char>(code_point));

@@ -32,11 +32,15 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # --- strict warnings (first-party targets only; never exported) -------------
 function(sncf_apply_strict_warnings target)
+  if(MSVC)
+    # The sources are UTF-8, whatever warnings are asked for.
+    target_compile_options(${target} PRIVATE /utf-8)
+  endif()
   if(NOT SNCF_STRICT_WARNINGS)
     return()
   endif()
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /EHsc)
+    target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /EHsc)
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   else()
     target_compile_options(${target} PRIVATE
@@ -157,6 +161,27 @@ if(SNCF_BUILD_TESTS)
   # hang is a defect rather than a skipped test.
   add_test(NAME sncf_tests COMMAND sncf_tests)
   set_tests_properties(sncf_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+  # One program per subject of the contract.
+  foreach(subject IN ITEMS evidence authority journal recovery transport tool)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/test_contract_${subject}.cpp" AND
+       (SNCF_BUILD_TOOLS OR NOT subject STREQUAL "tool"))
+      add_executable(test_contract_${subject}
+        tests/test_main.cpp tests/contract/test_contract_${subject}.cpp)
+      target_link_libraries(test_contract_${subject} PRIVATE sncf::sncf Threads::Threads)
+      target_include_directories(test_contract_${subject} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      sncf_apply_strict_warnings(test_contract_${subject})
+      sncf_apply_asan(test_contract_${subject})
+      if(WIN32)
+        target_link_libraries(test_contract_${subject} PRIVATE ws2_32)
+      endif()
+      if(SNCF_BUILD_TOOLS)
+        add_dependencies(test_contract_${subject} sncf_cli)
+      endif()
+      add_test(NAME test_contract_${subject} COMMAND test_contract_${subject})
+    endif()
+  endforeach()
 endif()
 
 # --- installation ----------------------------------------------------------

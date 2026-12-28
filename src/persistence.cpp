@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <system_error>
 #include <thread>
 
@@ -18,6 +19,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -29,6 +31,7 @@ constexpr std::array<char, 8> kSnapshotMagic{'S', 'N', 'C', 'F', 'S', 'N', 'P', 
 constexpr std::size_t kJournalHeaderBytes = 24U;
 constexpr std::size_t kSnapshotHeaderBytes = 40U;
 constexpr std::uint32_t kMaxFrameBytes = 16U * 1024U * 1024U;
+constexpr std::uint64_t kMaxSnapshotBytes = 64U * 1024U * 1024U;
 
 void put_u32(std::string& out, std::uint32_t value) {
   out.push_back(static_cast<char>(value & 0xFFU));
@@ -69,7 +72,7 @@ std::int64_t file_offset(std::FILE* file) noexcept {
 #if defined(_WIN32)
   return static_cast<std::int64_t>(_ftelli64(file));
 #else
-  return static_cast<std::int64_t(::ftello(file));
+  return static_cast<std::int64_t>(::ftello(file));
 #endif
 }
 
@@ -133,8 +136,18 @@ Result<std::string> read_whole_file(const std::filesystem::path& path, std::uint
   return data;
 }
 
+/// Opens by the native path, so a directory name outside the active code page
+/// works like any other.
+std::FILE* open_binary(const std::filesystem::path& path, bool create) noexcept {
+#if defined(_WIN32)
+  return ::_wfopen(path.c_str(), create ? L"wb" : L"r+b");
+#else
+  return std::fopen(path.c_str(), create ? "wb" : "r+b");
+#endif
+}
+
 Result<void> write_file_atomic_prepare(const std::filesystem::path& path, const std::string& bytes) noexcept {
-  std::FILE* file = std::fopen(path.string().c_str(), "wb");
+  std::FILE* file = open_binary(path, true);
   if (file == nullptr) {
     return Status(ReasonCode::RefusedJournalUnavailable, "temporary file could not be created");
   }
@@ -168,8 +181,11 @@ Result<void> replace_file(const std::filesystem::path& from, const std::filesyst
 #if defined(_WIN32)
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
     std::error_code kind;
-    const bool transient = error.category() == std::system_category() &&
-                           (error.value() == 5 || error.value() == 32 || error.value() == 33) &&
+    // MinGW reports the same conditions as generic errors.
+    const bool transient = ((error.category() == std::system_category() &&
+                             (error.value() == 5 || error.value() == 32 || error.value() == 33)) ||
+                            error == std::errc::permission_denied || error == std::errc::io_error ||
+                            error == std::errc::device_or_resource_busy) &&
                            !std::filesystem::is_directory(to, kind);
 #else
     const bool transient = false;
@@ -182,7 +198,47 @@ Result<void> replace_file(const std::filesystem::path& from, const std::filesyst
   if (error) {
     return Status(ReasonCode::RefusedJournalUnavailable, "atomic replace failed: " + error.message());
   }
+#if !defined(_WIN32)
+  // The new name is durable once its directory is. A snapshot has to be before
+  // the journal it replaces goes away.
+  const std::filesystem::path parent = to.has_parent_path() ? to.parent_path() : std::filesystem::path(".");
+  const int directory = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC);
+  const bool synced = directory >= 0 && ::fsync(directory) == 0;
+  if (directory >= 0) {
+    ::close(directory);
+  }
+  if (!synced) {
+    return Status(ReasonCode::RefusedCommitFailed, "the store directory could not be committed");
+  }
+#endif
   return {};
+}
+
+/// Whether an intact later record follows `offset`. A torn tail is the last
+/// thing in the file: a committed record behind the damage means that the bytes
+/// at `offset` were damaged, not left unfinished.
+bool committed_record_follows(const std::string& data, std::size_t offset, std::uint64_t expected,
+                              std::size_t max_record_bytes) noexcept {
+  for (std::size_t at = offset + 1U; at + 8U < data.size(); ++at) {
+    const std::uint32_t length = read_u32(data, at);
+    if (length == 0U || length > max_record_bytes || data.size() - at - 8U < length ||
+        data[at + 8U] != '{') {
+      continue;
+    }
+    const std::string_view payload(data.data() + at + 8U, length);
+    if (crc32c(payload.data(), payload.size()) != read_u32(data, at + 4U)) {
+      continue;
+    }
+    const auto parsed = parse_canonical(payload, ParseLimits{});
+    if (!parsed.ok()) {
+      continue;
+    }
+    const auto record = JournalRecord::from_value(parsed.value());
+    if (record.ok() && record.value().sequence.value() > expected) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -391,25 +447,30 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
   journal->options_ = std::move(options);
 
   std::error_code error;
-  std::filesystem::create_directories(journal->options_.directory, error);
-  if (error) {
-    return Status(ReasonCode::RefusedJournalUnavailable, "store directory could not be created");
+  const bool read_only = journal->options_.read_only;
+  if (!read_only) {
+    std::filesystem::create_directories(journal->options_.directory, error);
+    if (error) {
+      return Status(ReasonCode::RefusedJournalUnavailable, "store directory could not be created");
+    }
   }
   const auto journal_file = journal_path(journal->options_.directory);
   const auto snapshot_file = snapshot_path(journal->options_.directory);
   const auto journal_temp = journal->options_.directory / "journal.tmp";
   const auto snapshot_temp = journal->options_.directory / "snapshot.tmp";
-  std::filesystem::remove(journal_temp, error);
-  error.clear();
-  std::filesystem::remove(snapshot_temp, error);
-  error.clear();
+  if (!read_only) {
+    std::filesystem::remove(journal_temp, error);
+    error.clear();
+    std::filesystem::remove(snapshot_temp, error);
+    error.clear();
+  }
 
   RecordSequence first_sequence = RecordSequence::from_value(1U);
   bool have_snapshot = std::filesystem::exists(snapshot_file, error) && !error;
   error.clear();
   std::uint64_t snapshot_sequence_value = 0;
   if (have_snapshot) {
-    auto bytes = read_whole_file(snapshot_file, 64U * 1024U * 1024U);
+    auto bytes = read_whole_file(snapshot_file, kMaxSnapshotBytes);
     if (bytes.ok() && bytes.value().size() >= kSnapshotHeaderBytes &&
         magic_matches(bytes.value(), 0, kSnapshotMagic)) {
       snapshot_sequence_value = read_u64(bytes.value(), 16U);
@@ -417,9 +478,14 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
     }
   }
 
-  const bool have_journal = std::filesystem::exists(journal_file, error) && !error;
-  error.clear();
-
+  const bool have_journal = std::filesystem::exists(journal_file, error);
+  if (error) {
+    // Not known to be missing: a journal must never be created over another.
+    return Status(ReasonCode::RefusedJournalUnavailable, "the journal could not be examined");
+  }
+  if (!have_journal && !have_snapshot && read_only) {
+    return Status(ReasonCode::RefusedJournalUnavailable, "there is no store in this directory");
+  }
   if (!have_journal) {
     journal->report_.disposition = have_snapshot ? RecoveryDisposition::CleanReopen : RecoveryDisposition::FreshStore;
     journal->report_.snapshot_sequence = snapshot_sequence_value;
@@ -514,7 +580,11 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
         break;
       }
       if (data.size() - offset - 8U < length) {
-        torn = true;
+        if (committed_record_follows(data, offset, expected.value(), journal->options_.max_record_bytes)) {
+          failure = Status(ReasonCode::RefusedJournalCorrupt, "record length is damaged mid-journal");
+        } else {
+          torn = true;
+        }
         break;
       }
       const std::string_view payload(data.data() + offset + 8U, length);
@@ -590,7 +660,7 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
       journal->report_.disposition = RecoveryDisposition::CleanReopen;
       journal->report_.detail = "store reopened cleanly";
     }
-    if (journal->report_.bytes_dropped > 0U) {
+    if (journal->report_.bytes_dropped > 0U && !read_only) {
       std::error_code resize_error;
       std::filesystem::resize_file(journal_file, valid_end, resize_error);
       if (resize_error) {
@@ -617,12 +687,14 @@ Result<std::unique_ptr<Journal>> Journal::open(Options options) noexcept {
   // Discard records the snapshot already contains. Compaction is allowed to
   // leave them behind when a crash interrupts the journal rewrite.
   if (snapshot_sequence_value > 0U) {
-    const auto first_kept = std::remove_if(
+    const auto first_kept = std::find_if(
         journal->recovered_.begin(), journal->recovered_.end(),
         [snapshot_sequence_value](const JournalRecord& record) {
-          return record.sequence.value() <= snapshot_sequence_value;
+          return record.sequence.value() > snapshot_sequence_value;
         });
-    journal->recovered_.erase(first_kept, journal->recovered_.end());
+    journal->covered_.assign(std::make_move_iterator(journal->recovered_.begin()),
+                             std::make_move_iterator(first_kept));
+    journal->recovered_.erase(journal->recovered_.begin(), first_kept);
     journal->report_.records_recovered = journal->recovered_.size();
   }
   return journal;
@@ -642,13 +714,20 @@ Result<void> Journal::open_append_stream() noexcept {
     put_u32(header, kStoreFormatVersion);
     put_u32(header, kSemanticsRevision);
     put_u64(header, next_sequence_.value());
-    auto written = write_file_atomic_prepare(path, header);
+    // Through a temporary file: a header cut off by a crash would refuse the
+    // store for good.
+    const auto staged = options_.directory / "journal.tmp";
+    auto written = write_file_atomic_prepare(staged, header);
     if (!written.ok()) {
       return written.status();
     }
+    auto placed = replace_file(staged, path);
+    if (!placed.ok()) {
+      return placed.status();
+    }
     bytes_ = 0;
   }
-  file_ = std::fopen(path.string().c_str(), "r+b");
+  file_ = open_binary(path, false);
   if (file_ == nullptr) {
     return Status(ReasonCode::RefusedJournalUnavailable, "journal could not be opened for append");
   }
@@ -674,6 +753,10 @@ Result<void> Journal::append(const Value& payload) noexcept {
   std::string body = payload.to_canonical();
   if (body.size() > options_.max_record_bytes) {
     return Status(ReasonCode::RefusedOversizedInput, "record exceeds max_record_bytes");
+  }
+  // A frame the next open would refuse costs the whole store, not one record.
+  if (const auto readable = parse_canonical(body, ParseLimits{}); !readable.ok()) {
+    return Status(readable.code(), "the record could not be read back: " + readable.status().detail());
   }
   if (needs_compaction()) {
     return Status(ReasonCode::RefusedStoreFull, "journal reached its configured bound before compaction");
@@ -807,6 +890,13 @@ Result<void> Journal::write_snapshot(const Value& document, RecordSequence seque
     return Status(ReasonCode::RefusedReadOnlyStore, "the store was opened read-only");
   }
   std::string payload = document.to_canonical();
+  // The snapshot replaces the history: it has to be readable before it does.
+  if (payload.size() + kSnapshotHeaderBytes > kMaxSnapshotBytes) {
+    return Status(ReasonCode::RefusedOversizedInput, "the snapshot exceeds its supported size");
+  }
+  if (const auto readable = parse_canonical(payload, ParseLimits{}); !readable.ok()) {
+    return Status(readable.code(), "the snapshot could not be read back: " + readable.status().detail());
+  }
   std::string bytes;
   bytes.reserve(payload.size() + kSnapshotHeaderBytes);
   bytes.append(kSnapshotMagic.data(), kSnapshotMagic.size());
@@ -843,7 +933,7 @@ Result<Value> Journal::load_snapshot() const noexcept {
   if (!std::filesystem::exists(snapshot_file, error) || error) {
     return Status(ReasonCode::RefusedSnapshotCorrupt, "snapshot is absent");
   }
-  auto bytes = read_whole_file(snapshot_file, 64U * 1024U * 1024U);
+  auto bytes = read_whole_file(snapshot_file, kMaxSnapshotBytes);
   if (!bytes.ok()) {
     return bytes.status();
   }

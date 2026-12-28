@@ -135,6 +135,9 @@ class Journal {
   [[nodiscard]] Result<void> write_snapshot(const Value& document, RecordSequence sequence) noexcept;
 
   [[nodiscard]] const std::vector<JournalRecord>& recovered() const noexcept { return recovered_; }
+  /// Records the snapshot covers but the journal still holds, in order. They are
+  /// the history to replay when the snapshot turns out to be unusable.
+  [[nodiscard]] const std::vector<JournalRecord>& covered() const noexcept { return covered_; }
   [[nodiscard]] const RecoveryReport& report() const noexcept { return report_; }
   [[nodiscard]] std::uint64_t record_count() const noexcept { return record_count_; }
   [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
@@ -169,6 +172,7 @@ class Journal {
   std::uint64_t header_bytes_ = 0;
   bool unusable_ = false;
   std::vector<JournalRecord> recovered_;
+  std::vector<JournalRecord> covered_;
   RecoveryReport report_;
 };
 

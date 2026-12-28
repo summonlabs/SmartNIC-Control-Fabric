@@ -57,7 +57,6 @@ struct Decision {
   /// Bounded structures that evicted an entry while forming this decision; the
   /// caller accounts for them once the decision is durable.
   std::uint64_t attempt_history_evictions = 0;
-  std::uint64_t lease_evictions = 0;
   bool supersedes_evidence = false;
 
   void note(ReasonCode code, std::string subject_text, std::string detail_text) {
@@ -79,12 +78,46 @@ struct Decision {
   }
 };
 
+/// Everything one journal record changes, decoded and checked. Once this exists
+/// the record can be installed without a failure in between.
+struct RecordPatches {
+  bool has_epoch = false;
+  CoordinatorEpoch epoch;
+  BootId boot;
+  std::optional<SmartNicRecord> smartnic;
+  std::optional<DeviceRecord> device;
+  std::optional<PackageRecord> package;
+  std::optional<CapabilityEvidenceRecord> evidence;
+  std::optional<ObservationRecord> observation;
+  std::vector<Lease> leases;
+  std::vector<LeaseId> leases_removed;
+  std::vector<InstanceRecord> instances;
+  std::vector<std::pair<ExclusiveScope, FencingToken>> fencing;
+  Value alloc;
+};
+
+/// Exclusive ownership of a store directory for the lifetime of the object. The
+/// operating system releases it when the owning process ends, however it ends.
+class StoreOwner {
+ public:
+  StoreOwner() = default;
+  ~StoreOwner() { release(); }
+  StoreOwner(const StoreOwner&) = delete;
+  StoreOwner& operator=(const StoreOwner&) = delete;
+  [[nodiscard]] Result<void> acquire(const std::filesystem::path& directory) noexcept;
+  void release() noexcept;
+
+ private:
+  std::intptr_t handle_ = -1;
+};
+
 class Fabric::Impl {
  public:
   Impl(Fabric::Options options_in, std::unique_ptr<Journal> journal_in) noexcept;
 
   Fabric::Options options;
   std::shared_ptr<Clock> clock;
+  std::unique_ptr<StoreOwner> owner;
   std::unique_ptr<Journal> journal;
   FabricState state;
   RecoveryReport recovery;
@@ -110,18 +143,16 @@ class Fabric::Impl {
   [[nodiscard]] Result<RecordSequence> commit(const Decision& decision, const CommandHeader& header,
                                               ReasonCode outcome, std::string_view operation) noexcept;
   [[nodiscard]] Result<void> apply(const JournalRecord& record) noexcept;
+  [[nodiscard]] Result<RecordPatches> decode_patches(const JournalRecord& record) const noexcept;
+  void install(const JournalRecord& record, RecordPatches patches) noexcept;
   /// How a command identity relates to the retained idempotency window.
   enum class DedupeState : std::uint8_t { New = 0, Replay = 1, BelowFloor = 2 };
 
-  [[nodiscard]] DedupeState dedupe_state(const CommandHeader& header, ReasonCode& outcome,
-                                         std::string& subject) const noexcept;
-  [[nodiscard]] bool dedupe_lookup(const CommandHeader& header, ReasonCode& outcome,
-                                   std::string& subject) const noexcept;
+  [[nodiscard]] DedupeState dedupe_state(const CommandHeader& header, DedupeEntry& answer) const noexcept;
   [[nodiscard]] std::optional<CommandId> dedupe_floor_for(PrincipalId principal) const noexcept;
   void raise_dedupe_floor(PrincipalId principal, CommandId command) noexcept;
   void push_dedupe(const JournalRecord& record) noexcept;
   void push_history(const JournalRecord& record) noexcept;
-  [[nodiscard]] std::optional<CommandOutcome> dedupe_outcome(const CommandHeader& header) const noexcept;
 
   // --- recovery -------------------------------------------------------------
   [[nodiscard]] Result<void> initialize() noexcept;
@@ -159,7 +190,8 @@ class Fabric::Impl {
   [[nodiscard]] Decision decide_activate(const ActivateRequest& request, bool for_plan) const;
   [[nodiscard]] Decision decide_acknowledge(const AcknowledgeRequest& request) const;
   [[nodiscard]] Decision decide_effect(const EffectReportRequest& request) const;
-  [[nodiscard]] Decision decide_intent(FunctionInstanceId instance, const AuthorityClaim& claim,
+  [[nodiscard]] Decision decide_intent(const CommandHeader& header, FunctionInstanceId instance,
+                                       const AuthorityClaim& claim,
                                        DesiredState desired, ReasonCode reason, bool rollback) const;
   [[nodiscard]] DeploymentPlan plan_from_decision(const PlanRequest& request, const Decision& decision) const;
 
@@ -168,8 +200,9 @@ class Fabric::Impl {
   /// when the table cannot be brought inside the bound.
   [[nodiscard]] bool prune_leases(Decision& decision) const;
 
-  [[nodiscard]] Result<void> check_authority(const AuthorityClaim& claim, const InstanceRecord& instance,
-                                             Decision& decision, bool require_authority) const;
+  /// `principal` is the one that acts; the lease has to be its own.
+  [[nodiscard]] Result<void> check_authority(PrincipalId principal, const AuthorityClaim& claim,
+                                             const InstanceRecord& instance, Decision& decision) const;
   [[nodiscard]] Result<void> check_compatibility(const InstanceRecord& instance, const PackageRecord& package,
                                                  Decision& decision) const;
   [[nodiscard]] const CapabilityEvidenceRecord* live_capability_evidence(const DeviceRecord& device,
